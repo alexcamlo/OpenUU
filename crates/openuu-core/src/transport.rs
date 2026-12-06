@@ -1115,6 +1115,12 @@ pub async fn dial_iroh_with_progress<F>(
 where
     F: FnMut(&str),
 {
+    if target_addr.relay_urls().next().is_some()
+        || target_addr.ip_addrs().any(|addr| !private_session_ip(addr.ip()))
+        || target_addr.ip_addrs().next().is_none()
+    {
+        return Err(OpenUUError::Wan("Only explicit private direct endpoints are permitted".into()));
+    }
     let direct_cnt = target_addr.ip_addrs().count();
     let ipv6_cnt = target_addr.ip_addrs().filter(|sa| sa.is_ipv6()).count();
     let relay_cnt = target_addr.relay_urls().count();
