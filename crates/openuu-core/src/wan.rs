@@ -689,8 +689,17 @@ pub async fn bind_iroh_endpoint_with_port(
     prefer_custom_relay_first: bool,
     preferred_port: u16,
 ) -> Result<(Endpoint, StunProbeOutcome)> {
-    let _ = (identity, local_only_no_relay, prefer_custom_relay_first, preferred_port);
-    Err(OpenUUError::Wan("WAN transport is disabled in this LAN-only build".into()))
+    let _ = (local_only_no_relay, prefer_custom_relay_first, preferred_port);
+    init_crypto();
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .clear_address_lookup()
+        .relay_mode(RelayMode::Disabled)
+        .secret_key(identity.iroh_secret.clone())
+        .alpns(vec![ALPN_OPENUU.to_vec()])
+        .bind()
+        .await
+        .map_err(|e| OpenUUError::Wan(format!("local endpoint bind failed: {e}")))?;
+    Ok((endpoint, StunProbeOutcome::default()))
 }
 
 /// Inspects the currently selected network path on an active `iroh` connection.
