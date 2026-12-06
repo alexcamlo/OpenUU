@@ -411,6 +411,9 @@ public sealed class AppUpdater : ObservableBase
 
     public async Task CheckForUpdatesAsync(bool manual, bool suppressDialog = false)
     {
+        // Local builds must never install upstream releases.
+        return;
+
         if (IsChecking) return;
         IsChecking = true;
         _lastCheckError = null;
@@ -604,6 +607,9 @@ public sealed class AppUpdater : ObservableBase
 
     public async Task PerformOneClickUpdateAsync()
     {
+        // Local builds must never install upstream releases.
+        return;
+
         var info = ReleaseInfo;
         if (info == null || IsInstalling) return;
         if (string.IsNullOrWhiteSpace(info.DownloadUrl))
