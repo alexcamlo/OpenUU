@@ -609,8 +609,10 @@ public sealed class AppState : ObservableBase, IDisposable
         {
         }
 
-        if (string.IsNullOrWhiteSpace(_prefs.HostPin))
-            _prefs.HostPin = Random.Shared.Next(0, 1_000_000).ToString("D6");
+        // Missing or legacy weak passwords (e.g. the old 6-digit PIN) are replaced with a strong one.
+        // The Rust core enforces the same policy in openuu_start_host.
+        if (!OpenUUBridge.IsAcceptableHostPassword(_prefs.HostPin))
+            _prefs.HostPin = OpenUUBridge.GenerateStrongPassword();
 
         _hostPin = _prefs.HostPin;
         _quickConnectTarget = DeviceCodeFormatter.FormatInput(_prefs.ManualHostIp);

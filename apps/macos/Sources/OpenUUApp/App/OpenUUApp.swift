@@ -102,7 +102,12 @@ final class AppState: ObservableObject {
     @Published var isHostRunning = false
     @Published var activeStreamCount: Int = 0
     @Published var hostPort: UInt16 = 39481
-    @Published var hostPIN: String = UserDefaults.standard.string(forKey: PrefKey.hostPIN) ?? String(format: "%06d", Int.random(in: 0...999999)) {
+    // Missing or legacy weak passwords (e.g. the old 6-digit PIN) are replaced with a strong one.
+    // The Rust core enforces the same policy in openuu_start_host.
+    @Published var hostPIN: String = {
+        let stored = UserDefaults.standard.string(forKey: PrefKey.hostPIN)
+        return OpenUUBridge.isAcceptableHostPassword(stored) ? stored! : OpenUUBridge.generateStrongPassword()
+    }() {
         didSet { UserDefaults.standard.set(hostPIN, forKey: PrefKey.hostPIN) }
     }
     @Published var isHostPasswordRevealed: Bool = false
