@@ -360,21 +360,7 @@ public sealed class AppUpdater : ObservableBase
     public void StartScheduledChecks()
     {
         _dailyTimer?.Stop();
-        _dailyTimer = new DispatcherTimer
-        {
-            Interval = TimeSpan.FromHours(6)
-        };
-        _dailyTimer.Tick += async (_, _) => await RunScheduledCheckIfDueAsync(isLaunch: false);
-        _dailyTimer.Start();
-
-        _ = Task.Run(async () =>
-        {
-            await Task.Delay(2200);
-            System.Windows.Application.Current?.Dispatcher.InvokeAsync(async () =>
-            {
-                await RunScheduledCheckIfDueAsync(isLaunch: true);
-            });
-        });
+        _dailyTimer = null;
     }
 
     private async Task RunScheduledCheckIfDueAsync(bool isLaunch)
@@ -411,6 +397,9 @@ public sealed class AppUpdater : ObservableBase
 
     public async Task CheckForUpdatesAsync(bool manual, bool suppressDialog = false)
     {
+        // Local builds must never install upstream releases.
+        return;
+
         if (IsChecking) return;
         IsChecking = true;
         _lastCheckError = null;
@@ -582,16 +571,7 @@ public sealed class AppUpdater : ObservableBase
 
     public void OpenReleaseInBrowser()
     {
-        string target = !string.IsNullOrWhiteSpace(ReleaseInfo?.DownloadUrl)
-            ? ReleaseInfo!.DownloadUrl
-            : (ReleaseInfo?.HtmlUrl ?? GithubReleasesPage);
-        try
-        {
-            Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
-        }
-        catch
-        {
-        }
+        // LAN-only builds never open upstream release URLs.
     }
 
     public void CancelDownload()
@@ -604,6 +584,9 @@ public sealed class AppUpdater : ObservableBase
 
     public async Task PerformOneClickUpdateAsync()
     {
+        // Local builds must never install upstream releases.
+        return;
+
         var info = ReleaseInfo;
         if (info == null || IsInstalling) return;
         if (string.IsNullOrWhiteSpace(info.DownloadUrl))

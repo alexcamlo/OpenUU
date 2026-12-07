@@ -1,0 +1,32 @@
+rules:
+  - id: rust-unconditional-invalid-certificate-acceptance
+    languages: [rust]
+    severity: ERROR
+    message: TLS certificate validation must not be disabled.
+    pattern: $CLIENT.danger_accept_invalid_certs(true)
+  - id: rust-unconditional-invalid-hostname-acceptance
+    languages: [rust]
+    severity: ERROR
+    message: TLS hostname validation must not be disabled.
+    pattern: $CLIENT.danger_accept_invalid_hostnames(true)
+  - id: dotnet-accept-any-server-certificate
+    languages: [csharp]
+    severity: ERROR
+    message: Review unconditional TLS certificate acceptance.
+    pattern-either:
+      - pattern: $HANDLER.ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator
+      - pattern: $HANDLER.ServerCertificateCustomValidationCallback = (...) => true
+  - id: swift-upstream-update-endpoint
+    languages: [generic]
+    severity: WARNING
+    message: Upstream update infrastructure remains in desktop source; verify unreachable and remove when possible.
+    paths:
+      include:
+        - '**/AppUpdater.swift'
+        - '**/AppUpdater.cs'
+    pattern-regex: 'https://(?:api\.)?github\.com/repos/onekb/OpenUU/releases[^" ]*'
+  - id: desktop-hardcoded-public-infrastructure
+    languages: [generic]
+    severity: WARNING
+    message: Review hardcoded public infrastructure and prove no runtime access.
+    pattern-regex: 'https://openuu(?:-relay)?\.1kb\.ren'

@@ -268,6 +268,9 @@ final class AppUpdater: NSObject, ObservableObject {
     }
 
     func startScheduledChecks() {
+        // Local builds must never install upstream releases.
+        return;
+
         dailyTimer?.invalidate()
         // Check every 6 hours whether >= 24h has elapsed since last check
         dailyTimer = Timer.scheduledTimer(withTimeInterval: 6 * 3600, repeats: true) { [weak self] _ in
@@ -323,6 +326,9 @@ final class AppUpdater: NSObject, ObservableObject {
     }
 
     func checkForUpdates(manual: Bool, suppressPopup: Bool = false) async {
+        // Local builds must never install upstream releases.
+        return;
+
         guard !isChecking else { return }
         isChecking = true
         lastCheckErrorMessage = nil
@@ -465,6 +471,9 @@ final class AppUpdater: NSObject, ObservableObject {
     }
 
     func openReleaseInBrowser() {
+        // Local builds must never install upstream releases.
+        return;
+
         let target = releaseInfo?.downloadURL.isEmpty == false
             ? releaseInfo!.downloadURL
             : (releaseInfo?.htmlURL ?? Self.githubReleasesPage)
@@ -480,6 +489,9 @@ final class AppUpdater: NSObject, ObservableObject {
     }
 
     func performOneClickUpdate() {
+        // Local builds must never install upstream releases.
+        return;
+
         guard let info = releaseInfo, !installPhase.isBusy else { return }
         guard !info.downloadURL.isEmpty, let dlURL = URL(string: info.downloadURL) else {
             openReleaseInBrowser()

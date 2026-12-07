@@ -1,0 +1,56 @@
+name: Security audit
+on:
+  push:
+    branches: [security-hardening]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned RustSec scanner
+        working-directory: ${{ runner.temp }}
+        run: cargo install cargo-audit --version 0.22.2 --locked
+      - name: Audit workspace lockfile
+        working-directory: ${{ runner.temp }}
+        run: cargo audit --file "$GITHUB_WORKSPACE/Cargo.lock" --deny warnings
+      - name: Audit separate web lockfile
+        if: always()
+        working-directory: ${{ runner.temp }}
+        run: cargo audit --file "$GITHUB_WORKSPACE/crates/openuu-web/Cargo.lock" --deny warnings
+  dotnet:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Audit direct and transitive NuGet packages
+        shell: pwsh
+        run: |
+          dotnet restore apps/windows/OpenUUApp/OpenUUApp.csproj -p:NuGetAudit=true -p:NuGetAuditMode=all '-warnaserror:NU1900;NU1901;NU1902;NU1903;NU1904;NU1905'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet list apps/windows/OpenUUApp/OpenUUApp.csproj package --vulnerable --include-transitive --format json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  source-review:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned static scanner
+        run: python3 -m venv "$RUNNER_TEMP/scanner" && "$RUNNER_TEMP/scanner/bin/pip" install 'semgrep==1.188.0'
+      - name: Scan security-sensitive code with local rules
+        run: |
+          "$RUNNER_TEMP/scanner/bin/semgrep" scan --config security/semgrep.yml --metrics off --disable-version-check --strict --error crates/openuu-core apps/macos apps/windows scripts
+      - name: Inventory network and process execution paths for manual review
+        if: always()
+        shell: bash
+        run: |
+          git grep -nEi 'https?://|wss?://|URLSession|HttpClient|danger_accept_invalid_certs|Command::new|ProcessStartInfo|Process\(' -- crates/openuu-core/src apps/macos/Sources apps/windows/OpenUUApp scripts || test "$?" -eq 1

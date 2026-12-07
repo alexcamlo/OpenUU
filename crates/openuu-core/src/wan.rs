@@ -286,7 +286,7 @@ pub fn is_lan_or_private_ip(ip: IpAddr) -> bool {
 pub fn local_private_ipv4s() -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
     // 1. Fast UDP routing-table probe so the active default LAN IP stays prioritized first
-    for target in ["192.168.1.1:80", "10.0.0.1:80", "172.16.0.1:80", "223.5.5.5:53"] {
+    for target in ["192.168.1.1:80", "10.0.0.1:80", "172.16.0.1:80"] {
         if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
             if sock.connect(target).is_ok() {
                 if let Ok(SocketAddr::V4(local)) = sock.local_addr() {
@@ -461,172 +461,13 @@ pub(crate) fn parse_stun_binding_response(
 /// `IPv4:Port` mapping and NAT symmetry in ~40-80ms, and immediately closes the socket so `iroh`
 /// can bind the exact same local UDP port and reuse the live NAT mapping.
 pub async fn probe_stun_nat_mapping(preferred_v4_port: u16) -> StunProbeOutcome {
-    let sock = if preferred_v4_port != 0 {
-        match tokio::net::UdpSocket::bind(SocketAddrV4::new(
-            Ipv4Addr::UNSPECIFIED,
-            preferred_v4_port,
-        ))
-        .await
-        {
-            Ok(s) => s,
-            Err(_) => match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
-                Ok(s) => s,
-                Err(_) => return StunProbeOutcome::default(),
-            },
-        }
-    } else {
-        match tokio::net::UdpSocket::bind("0.0.0.0:0").await {
-            Ok(s) => s,
-            Err(_) => return StunProbeOutcome::default(),
-        }
-    };
-
-    let bound_v4_port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
-    if bound_v4_port == 0 {
-        return StunProbeOutcome::default();
-    }
-
-    // Resolve STUN servers concurrently with a tight DNS timeout so poisoned/offline DNS never stalls startup
-    let mut resolve_tasks = Vec::with_capacity(STUN_SERVERS.len());
-    for &srv in STUN_SERVERS {
-        resolve_tasks.push(tokio::spawn(async move {
-            tokio::time::timeout(Duration::from_millis(320), tokio::net::lookup_host(srv))
-                .await
-                .ok()
-                .and_then(|r| r.ok())
-                .and_then(|mut iter| iter.find(|sa| sa.is_ipv4()))
-        }));
-    }
-
-    let mut targets: Vec<SocketAddr> = Vec::with_capacity(STUN_SERVERS.len());
-    for t in resolve_tasks {
-        if let Ok(Some(sa)) = t.await {
-            if !targets.iter().any(|existing| existing.ip() == sa.ip()) {
-                targets.push(sa);
-            }
-        }
-    }
-
-    if targets.is_empty() {
-        drop(sock);
-        return StunProbeOutcome {
-            bound_v4_port,
-            external_addrs: Vec::new(),
-            symmetric_nat: false,
-        };
-    }
-
-    let mut sent_tx: Vec<(SocketAddr, [u8; 12])> = Vec::with_capacity(targets.len());
-    for target in targets {
-        let mut tx_id = [0u8; 12];
-        rand::thread_rng().fill_bytes(&mut tx_id);
-        let req = build_stun_binding_request(&tx_id);
-        if sock.send_to(&req, target).await.is_ok() {
-            sent_tx.push((target, tx_id));
-        }
-    }
-
-    let mut observations: Vec<(IpAddr, SocketAddr)> = Vec::with_capacity(2);
-    let overall_deadline = tokio::time::Instant::now() + Duration::from_millis(580);
-    let mut second_reply_deadline: Option<tokio::time::Instant> = None;
-    let mut recv_buf = [0u8; 256];
-
-    loop {
-        let cur_deadline = match second_reply_deadline {
-            Some(d) if d < overall_deadline => d,
-            _ => overall_deadline,
-        };
-        let now = tokio::time::Instant::now();
-        if now >= cur_deadline {
-            break;
-        }
-        match tokio::time::timeout(cur_deadline - now, sock.recv_from(&mut recv_buf)).await {
-            Ok(Ok((n, from))) => {
-                for &(srv_addr, ref tx_id) in &sent_tx {
-                    if let Some(mapped) = parse_stun_binding_response(&recv_buf[..n], tx_id) {
-                        if !is_lan_or_private_ip(mapped.ip())
-                            && !is_unusable_direct_ip(mapped.ip())
-                        {
-                            let srv_ip = srv_addr.ip();
-                            let _ = from;
-                            if !observations.iter().any(|(ip, _)| *ip == srv_ip) {
-                                observations.push((srv_ip, mapped));
-                            }
-                            if observations.len() == 1 && second_reply_deadline.is_none() {
-                                second_reply_deadline =
-                                    Some(tokio::time::Instant::now() + Duration::from_millis(95));
-                            }
-                        }
-                        break;
-                    }
-                }
-                if observations.len() >= 2 {
-                    break;
-                }
-            }
-            _ => break,
-        }
-    }
-
-    // Release the socket BEFORE returning so `iroh` can immediately bind `0.0.0.0:bound_v4_port`.
-    drop(sock);
-
-    let mut external_addrs = Vec::new();
-    let mut symmetric_nat = false;
-    if let Some(&(_, first)) = observations.first() {
-        external_addrs.push(first);
-        if let Some(&(_, second)) = observations.get(1) {
-            if second != first {
-                symmetric_nat = true;
-                if !external_addrs.contains(&second) {
-                    external_addrs.push(second);
-                }
-                // Match iroh's `Qad4LocalPort`: if Host uses a fixed port and user set up router port-forwarding / DMZ
-                if preferred_v4_port != 0 {
-                    let static_fwd = SocketAddr::new(first.ip(), bound_v4_port);
-                    if !external_addrs.contains(&static_fwd) {
-                        external_addrs.push(static_fwd);
-                    }
-                }
-                // Sequential-port Symmetric NAT prediction (delta +1 / +2 allocation)
-                if first.ip() == second.ip() {
-                    let diff = second.port() as i32 - first.port() as i32;
-                    if diff.abs() >= 1 && diff.abs() <= 2 {
-                        let predicted = second.port() as i32 + diff;
-                        if (1024..=65534).contains(&predicted) {
-                            let pred_sa = SocketAddr::new(second.ip(), predicted as u16);
-                            if !external_addrs.contains(&pred_sa) {
-                                external_addrs.push(pred_sa);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    debug!(
-        bound_v4_port,
-        ?external_addrs,
-        symmetric_nat,
-        "STUN pre-probe completed"
-    );
-
-    StunProbeOutcome {
-        bound_v4_port,
-        external_addrs,
-        symmetric_nat,
-    }
+    StunProbeOutcome::default()
 }
 
 /// Lightweight ephemeral STUN check used by long-running Hosts to detect ISP PPPoE public IPv4 changes
 /// without disturbing the active `iroh` UDP socket.
 pub async fn probe_public_ipv4_ephemeral() -> Option<Ipv4Addr> {
-    let res = probe_stun_nat_mapping(0).await;
-    res.external_addrs.into_iter().find_map(|sa| match sa.ip() {
-        IpAddr::V4(v4) => Some(v4),
-        IpAddr::V6(_) => None,
-    })
+    None
 }
 
 fn pick_available_v6_port(preferred: u16) -> u16 {
@@ -749,51 +590,11 @@ impl ServerCertVerifier for InsecureRelayTlsVerifier {
 /// returning `RelayConfig`s for healthy relays (automatically disabling UDP 7842 QAD on Cloudflare
 /// Tunnel relays while preserving QAD on direct HK/VPS relays).
 async fn probe_reachable_relay_configs(
-    relays: &[RelayUrl],
-    allow_insecure_tls: bool,
-    auth_token: &str,
+    _relays: &[RelayUrl],
+    _allow_insecure_tls: bool,
+    _auth_token: &str,
 ) -> Vec<RelayConfig> {
-    if relays.is_empty() {
-        return Vec::new();
-    }
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_millis(3500))
-        .connect_timeout(Duration::from_millis(2500))
-        .danger_accept_invalid_certs(allow_insecure_tls)
-        .build()
-    else {
-        return relays
-            .iter()
-            .cloned()
-            .map(|u| build_relay_config(u, None, auth_token))
-            .collect();
-    };
-
-    let token_owned = auth_token.to_string();
-    let mut handles = Vec::with_capacity(relays.len());
-    for url in relays {
-        let client = client.clone();
-        let relay_url = url.clone();
-        let tok = token_owned.clone();
-        handles.push(tokio::spawn(async move {
-            let base = relay_url.to_string();
-            let ping_url = format!("{}/ping", base.trim_end_matches('/'));
-            match client.get(&ping_url).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    Some(build_relay_config(relay_url, Some(resp.headers()), &tok))
-                }
-                _ => None,
-            }
-        }));
-    }
-
-    let mut healthy = Vec::new();
-    for h in handles {
-        if let Ok(Some(cfg)) = h.await {
-            healthy.push(cfg);
-        }
-    }
-    healthy
+    Vec::new()
 }
 
 /// Concurrently probes custom `iroh-relay` URLs (`GET <relay>/ping`) with a short timeout,
@@ -803,11 +604,7 @@ pub async fn probe_reachable_relays(
     relays: &[RelayUrl],
     allow_insecure_tls: bool,
 ) -> Vec<RelayUrl> {
-    probe_reachable_relay_configs(relays, allow_insecure_tls, "")
-        .await
-        .into_iter()
-        .map(|c| c.url)
-        .collect()
+    Vec::new()
 }
 
 /// Build a WAN-tuned `iroh::Endpoint` with cascading relay configuration:
@@ -852,132 +649,16 @@ pub async fn bind_iroh_endpoint_with_port(
     prefer_custom_relay_first: bool,
     preferred_port: u16,
 ) -> Result<(Endpoint, StunProbeOutcome)> {
+    let _ = (local_only_no_relay, prefer_custom_relay_first, preferred_port);
     init_crypto();
-
-    let idle_timeout = Duration::from_secs(20)
-        .try_into()
-        .map_err(|e| OpenUUError::Wan(format!("idle timeout invalid: {e}")))?;
-
-    let quic_cfg = QuicTransportConfig::builder()
-        .initial_mtu(1200)
-        .min_mtu(1200)
-        .initial_rtt(Duration::from_millis(40))
-        .keep_alive_interval(Duration::from_secs(4))
-        .max_idle_timeout(Some(idle_timeout))
-        // Keep WAN/Relay QUIC send/receive windows bounded (~1 MB per stream) so slow relays
-        // cannot accumulate 16 MB (60s+) of stale video frames while healthy relays can burst 1080p/2K IDRs.
-        .stream_receive_window(VarInt::from_u32(1024 * 1024))
-        .receive_window(VarInt::from_u32(3 * 1024 * 1024))
-        .send_window(1024 * 1024)
-        .build();
-
-    let custom_relays = parse_custom_relay_urls(&identity.wan_config.relay_url);
-    let relay_token = identity.wan_config.relay_auth_token.trim();
-
-    // Run domestic STUN NAT pre-probing and custom Relay HTTP health checks concurrently so STUN adds ~0ms startup delay!
-    let (stun_outcome, healthy_custom_cfgs) = if local_only_no_relay {
-        (StunProbeOutcome::default(), Vec::new())
-    } else if !custom_relays.is_empty() && prefer_custom_relay_first {
-        tokio::join!(
-            probe_stun_nat_mapping(preferred_port),
-            probe_reachable_relay_configs(
-                &custom_relays,
-                identity.wan_config.allow_insecure_tls,
-                relay_token,
-            )
-        )
-    } else {
-        (probe_stun_nat_mapping(preferred_port).await, Vec::new())
-    };
-
-    let make_base_builder = |quic_cfg: QuicTransportConfig| -> iroh::endpoint::Builder {
-        let mut builder = if local_only_no_relay {
-            Endpoint::builder(presets::Minimal)
-                .clear_address_lookup()
-                .relay_mode(RelayMode::Disabled)
-        } else if !custom_relays.is_empty() && !identity.wan_config.enable_public_fallback {
-            // Strict private relay mode (e.g. Cloudflare Tunnel / Hong Kong self-hosted relay only, zero overseas n0 traffic)
-            let cfgs: Vec<RelayConfig> = custom_relays
-                .iter()
-                .cloned()
-                .map(|u| build_relay_config(u, None, relay_token))
-                .collect();
-            Endpoint::builder(presets::Minimal)
-                .clear_address_lookup()
-                .relay_mode(RelayMode::Custom(RelayMap::from_iter(cfgs)))
-        } else if !custom_relays.is_empty() && prefer_custom_relay_first {
-            // True cascading fallback for Host: anchor on healthy custom relay(s) first;
-            // only fall back to overseas public n0 relays when every custom relay is unreachable.
-            if !healthy_custom_cfgs.is_empty() {
-                Endpoint::builder(presets::Minimal)
-                    .clear_address_lookup()
-                    .relay_mode(RelayMode::Custom(RelayMap::from_iter(
-                        healthy_custom_cfgs.clone(),
-                    )))
-            } else {
-                let mut b = Endpoint::builder(presets::N0);
-                if !identity.wan_config.coord_url.trim().is_empty() {
-                    b = b.clear_address_lookup();
-                }
-                b
-            }
-        } else if !custom_relays.is_empty() {
-            // Client custom-relay-first mode: anchor strictly on configured custom relay(s)
-            // (e.g. 29ms Singapore openuu-relay.1kb.ren) instead of merging overseas n0 relays
-            // (which cause DNS failures on China Mobile 5G and cause iroh to pick US-West as home relay!).
-            let cfgs: Vec<RelayConfig> = custom_relays
-                .iter()
-                .cloned()
-                .map(|u| build_relay_config(u, None, relay_token))
-                .collect();
-            let relay_map = RelayMap::from_iter(cfgs);
-            Endpoint::builder(presets::Minimal)
-                .clear_address_lookup()
-                .relay_mode(RelayMode::Custom(relay_map))
-        } else {
-            Endpoint::builder(presets::N0)
-        };
-
-        if identity.wan_config.allow_insecure_tls {
-            builder = builder.ca_tls_config(CaTlsConfig::custom_server_cert_verifier(Arc::new(
-                |_provider| Ok(Arc::new(InsecureRelayTlsVerifier)),
-            )));
-        }
-
-        builder
-            .secret_key(identity.iroh_secret.clone())
-            .alpns(vec![ALPN_OPENUU.to_vec()])
-            .transport_config(quic_cfg)
-    };
-
-    // Attempt binding the exact STUN-probed UDP port first so external NAT mappings match 1:1
-    if !local_only_no_relay && stun_outcome.bound_v4_port != 0 {
-        let v4_port = stun_outcome.bound_v4_port;
-        let v6_port = pick_available_v6_port(v4_port);
-        if let Ok(b_v4) = make_base_builder(quic_cfg.clone()).bind_addr_with_opts(
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, v4_port)),
-            BindOpts::default(),
-        ) {
-            if let Ok(mut b) = b_v4.bind_addr_with_opts(
-                SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, v6_port, 0, 0)),
-                BindOpts::default().set_is_required(false),
-            ) {
-                for &ext in &stun_outcome.external_addrs {
-                    b = b.external_addr(ext);
-                }
-                if let Ok(ep) = b.bind().await {
-                    return Ok((ep, stun_outcome));
-                }
-            }
-        }
-    }
-
-    // Fallback: OS-assigned random port if `bound_v4_port` lost a sub-millisecond bind race
-    let endpoint = make_base_builder(quic_cfg)
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .clear_address_lookup()
+        .relay_mode(RelayMode::Disabled)
+        .secret_key(identity.iroh_secret.clone())
+        .alpns(vec![ALPN_OPENUU.to_vec()])
         .bind()
         .await
-        .map_err(|e| OpenUUError::Wan(format!("iroh endpoint bind failed: {e}")))?;
-
+        .map_err(|e| OpenUUError::Wan(format!("local endpoint bind failed: {e}")))?;
     Ok((endpoint, StunProbeOutcome::default()))
 }
 
@@ -1186,13 +867,8 @@ pub fn build_coord_signing_message(
     }
 }
 
-fn build_http_client(allow_insecure_tls: bool) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .connect_timeout(Duration::from_secs(4))
-        .danger_accept_invalid_certs(allow_insecure_tls)
-        .build()
-        .map_err(|e| OpenUUError::Wan(format!("http client init failed: {e}")))
+fn build_http_client(_allow_insecure_tls: bool) -> Result<reqwest::Client> {
+    Err(OpenUUError::Wan("HTTP coordination disabled in LAN-only build".into()))
 }
 
 pub async fn coord_register_heartbeat(
@@ -1202,58 +878,7 @@ pub async fn coord_register_heartbeat(
     ticket: &str,
     host_pin: Option<&str>,
 ) -> Result<CoordRegisterResp> {
-    let base = coord_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Err(OpenUUError::Wan("coord_url is empty".into()));
-    }
-    let client = build_http_client(allow_insecure_tls)?;
-    let ts = now_epoch_ms();
-    let endpoint_id = identity.endpoint_id_str();
-    let pubkey_hex = hex::encode(identity.iroh_secret.public().as_bytes());
-    let pin_proof_hex = host_pin
-        .map(|p| compute_pin_proof_hex(&identity.device_code, p))
-        .unwrap_or_default();
-    let msg = build_coord_signing_message(
-        &identity.device_code,
-        &endpoint_id,
-        ticket,
-        ts,
-        &pin_proof_hex,
-    );
-    let signature_hex = identity.sign_hex(&msg);
-
-    let req = CoordRegisterReq {
-        device_code: identity.device_code.clone(),
-        device_id: identity.device_id.clone(),
-        device_name: identity.device_name.clone(),
-        endpoint_id,
-        pubkey_hex,
-        pin_proof_hex,
-        ticket: ticket.to_string(),
-        timestamp_ms: ts,
-        signature_hex,
-    };
-
-    let url = format!("{base}/v1/register");
-    debug!("Registering device code {} with {url}", identity.device_code);
-    let resp = client
-        .post(&url)
-        .json(&req)
-        .send()
-        .await
-        .map_err(|e| OpenUUError::Wan(format!("coord register failed: {e}")))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(OpenUUError::Wan(format!(
-            "coord register HTTP {status}: {body}"
-        )));
-    }
-
-    resp.json::<CoordRegisterResp>()
-        .await
-        .map_err(|e| OpenUUError::Wan(format!("coord register decode failed: {e}")))
+    Err(OpenUUError::Wan("Coordination disabled".into()))
 }
 
 pub async fn coord_resolve_code(
@@ -1262,49 +887,7 @@ pub async fn coord_resolve_code(
     raw_code: &str,
     pin: &str,
 ) -> Result<CoordResolveResp> {
-    let base = coord_url.trim().trim_end_matches('/');
-    if base.is_empty() {
-        return Err(OpenUUError::Wan("未配置设备码寻址服务器地址 (coord_url)".into()));
-    }
-    let code = normalize_device_code(raw_code);
-    let pin_proof = compute_pin_proof_hex(&code, pin);
-    if code.len() != 9 || pin_proof.is_empty() {
-        return Err(OpenUUError::PairingRejected(
-            UNIFIED_AUTH_OR_CODE_ERR.into(),
-        ));
-    }
-    let client = build_http_client(allow_insecure_tls)?;
-    let url = format!("{base}/v1/resolve/{code}");
-    let resp = client
-        .get(&url)
-        .header("X-OpenUU-Pin-Proof", pin_proof)
-        .send()
-        .await
-        .map_err(|e| OpenUUError::Wan(format!("查询寻址服务失败: {e}")))?;
-
-    match resp.status().as_u16() {
-        429 => return Err(OpenUUError::PairingRejected(RATE_LIMIT_ERR.into())),
-        401 | 403 | 404 => {
-            return Err(OpenUUError::PairingRejected(
-                UNIFIED_AUTH_OR_CODE_ERR.into(),
-            ))
-        }
-        s if !(200..300).contains(&s) => {
-            return Err(OpenUUError::Wan(format!("寻址服务返回 HTTP {s}")))
-        }
-        _ => {}
-    }
-
-    let parsed = resp
-        .json::<CoordResolveResp>()
-        .await
-        .map_err(|e| OpenUUError::Wan(format!("解析寻址响应失败: {e}")))?;
-    if !parsed.found {
-        return Err(OpenUUError::PairingRejected(
-            UNIFIED_AUTH_OR_CODE_ERR.into(),
-        ));
-    }
-    Ok(parsed)
+    Err(OpenUUError::Wan("Coordination disabled".into()))
 }
 
 /// Resolves an already-trusted peer by its 256-bit Ed25519 `endpoint_id` (64 hex chars -> 2^256 keyspace,
@@ -1314,36 +897,7 @@ pub async fn coord_resolve_endpoint(
     allow_insecure_tls: bool,
     endpoint_id: &str,
 ) -> Result<CoordResolveResp> {
-    let base = coord_url.trim().trim_end_matches('/');
-    let clean_ep = endpoint_id.trim().to_lowercase();
-    if base.is_empty() || clean_ep.len() != 64 {
-        return Err(OpenUUError::PairingRejected(
-            UNIFIED_AUTH_OR_CODE_ERR.into(),
-        ));
-    }
-    let client = build_http_client(allow_insecure_tls)?;
-    let url = format!("{base}/v1/resolve-endpoint/{clean_ep}");
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| OpenUUError::Wan(format!("查询寻址服务失败: {e}")))?;
-
-    match resp.status().as_u16() {
-        429 => return Err(OpenUUError::PairingRejected(RATE_LIMIT_ERR.into())),
-        401 | 403 | 404 => {
-            return Err(OpenUUError::PairingRejected(
-                UNIFIED_AUTH_OR_CODE_ERR.into(),
-            ))
-        }
-        s if !(200..300).contains(&s) => {
-            return Err(OpenUUError::Wan(format!("寻址服务返回 HTTP {s}")))
-        }
-        _ => {}
-    }
-    resp.json::<CoordResolveResp>()
-        .await
-        .map_err(|e| OpenUUError::Wan(format!("解析寻址响应失败: {e}")))
+    Err(OpenUUError::Wan("Coordination disabled".into()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1388,33 +942,7 @@ pub async fn coord_resolve_batch(
     allow_insecure_tls: bool,
     queries: &[BatchProbeQueryItem],
 ) -> Result<HashMap<String, BatchProbeResultItem>> {
-    let base = coord_url.trim().trim_end_matches('/');
-    if base.is_empty() || queries.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let slice: Vec<BatchProbeQueryItem> = queries.iter().take(32).cloned().collect();
-    let client = build_http_client(allow_insecure_tls)?;
-    let url = format!("{base}/v1/resolve-batch");
-    let resp = client
-        .post(&url)
-        .json(&CoordResolveBatchReq { queries: slice })
-        .send()
-        .await
-        .map_err(|e| OpenUUError::Wan(format!("批量查询寻址服务失败: {e}")))?;
-
-    if !resp.status().is_success() {
-        return Ok(HashMap::new());
-    }
-    let parsed = resp
-        .json::<CoordResolveBatchResp>()
-        .await
-        .map_err(|e| OpenUUError::Wan(format!("解析批量寻址响应失败: {e}")))?;
-
-    let mut out = HashMap::with_capacity(parsed.items.len());
-    for item in parsed.items {
-        out.insert(item.id.clone(), item);
-    }
-    Ok(out)
+    Err(OpenUUError::Wan("Coordination disabled".into()))
 }
 
 impl Default for CoordResolveResp {

@@ -20,9 +20,9 @@ fn default_true() -> bool {
     true
 }
 
-pub const DEFAULT_COORD_URL: &str = "https://openuu.1kb.ren";
-pub const DEFAULT_RELAY_URL: &str = "https://openuu-relay.1kb.ren";
-pub const DEFAULT_RELAY_AUTH_TOKEN: &str = "openuu-public-relay-fair-use";
+pub const DEFAULT_COORD_URL: &str = "";
+pub const DEFAULT_RELAY_URL: &str = "";
+pub const DEFAULT_RELAY_AUTH_TOKEN: &str = "";
 
 fn default_coord_url() -> String {
     DEFAULT_COORD_URL.to_string()
@@ -56,7 +56,7 @@ pub struct WanConfig {
     #[serde(default = "default_relay_auth_token", deserialize_with = "deserialize_null_string")]
     pub relay_auth_token: String,
     /// Keep public n0 relays & Pkarr/DNS lookup enabled as ultimate fallback behind custom relay.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enable_public_fallback: bool,
     /// Allow self-signed TLS certificates when deploying pure-IP HTTPS servers without a domain.
     #[serde(default)]
@@ -69,7 +69,7 @@ impl Default for WanConfig {
             coord_url: DEFAULT_COORD_URL.to_string(),
             relay_url: DEFAULT_RELAY_URL.to_string(),
             relay_auth_token: default_relay_auth_token(),
-            enable_public_fallback: true,
+            enable_public_fallback: false,
             allow_insecure_tls: false,
         }
     }
@@ -226,25 +226,9 @@ impl DeviceIdentity {
                 derived
             };
 
-            if cfg.wan_config.coord_url.trim().is_empty() {
-                cfg.wan_config.coord_url = DEFAULT_COORD_URL.to_string();
+            if cfg.wan_config != WanConfig::default() {
+                cfg.wan_config = WanConfig::default();
                 needs_save = true;
-            }
-            if cfg.wan_config.relay_url.trim().is_empty()
-                && cfg.wan_config.coord_url.trim() == DEFAULT_COORD_URL
-            {
-                cfg.wan_config.relay_url = DEFAULT_RELAY_URL.to_string();
-                needs_save = true;
-            }
-            if cfg.wan_config.relay_auth_token.trim().is_empty()
-                || (cfg.wan_config.relay_url.trim() == DEFAULT_RELAY_URL
-                    && cfg.wan_config.relay_auth_token.starts_with("ouu_"))
-            {
-                let default_tok = default_relay_auth_token();
-                if !default_tok.is_empty() {
-                    cfg.wan_config.relay_auth_token = default_tok;
-                    needs_save = true;
-                }
             }
 
             if needs_save {
@@ -405,8 +389,8 @@ impl DeviceIdentity {
         Ok(())
     }
 
-    pub fn set_wan_config(&mut self, wan_config: WanConfig) -> Result<()> {
-        self.wan_config = wan_config;
+    pub fn set_wan_config(&mut self, _wan_config: WanConfig) -> Result<()> {
+        self.wan_config = WanConfig::default();
         self.persist_to_disk()
     }
 

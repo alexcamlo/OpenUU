@@ -645,30 +645,33 @@ fn bind_dual_stack_udp(port: u16) -> std::io::Result<UdpSocket> {
 }
 
 /// Resolve a host string (`"192.168.1.5"`, `"240e:..."`, or DDNS `"home.example.com"`) + `port` into a `SocketAddr`.
+// Limit direct sessions to private LAN addresses, including Tailscale CGNAT and IPv6 ULA.
+fn private_session_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() ||
+            (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1])),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return private_session_ip(IpAddr::V4(v4));
+            }
+            v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 ||
+                (v6.segments()[0] & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 pub async fn resolve_host_socket_addr(host: &str, port: u16) -> Result<SocketAddr> {
     let trimmed = host.trim();
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, port));
+        return if private_session_ip(ip) { Ok(SocketAddr::new(ip, port)) } else { Err(OpenUUError::Wan("Public IP addresses are disabled".into())) };
     }
     // Strip optional brackets around IPv6 literal `[240e:...]`
     if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         if let Ok(ip) = inner.parse::<IpAddr>() {
-            return Ok(SocketAddr::new(ip, port));
+            return if private_session_ip(ip) { Ok(SocketAddr::new(ip, port)) } else { Err(OpenUUError::Wan("Public IP addresses are disabled".into())) };
         }
     }
-    let lookup_target = format!("{trimmed}:{port}");
-    let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host(&lookup_target)
-        .await
-        .map_err(|e| OpenUUError::Wan(format!("DNS resolve failed for {lookup_target}: {e}")))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(OpenUUError::Wan(format!(
-            "no IP addresses resolved for {trimmed}"
-        )));
-    }
-    // Prefer IPv6 global unicast or IPv4 cleanly
-    addrs.sort_by_key(|a| if a.is_ipv6() { 0u8 } else { 1u8 });
-    Ok(addrs[0])
+    Err(OpenUUError::Wan("LAN-only mode requires a numeric private IP address".into()))
 }
 
 /// Accept one incoming LAN/Direct Quinn Client connection with PIN verification.
@@ -709,6 +712,10 @@ pub async fn accept_quinn_incoming_handshake(
         debug!("quinn incoming aborted before handshake: {e}");
         OpenUUError::PreHandshakeClosed(format!("{e}"))
     })?;
+    if !private_session_ip(conn.remote_address().ip()) {
+        conn.close(0u32.into(), b"private network only");
+        return Err(OpenUUError::Wan("Public peer addresses are disabled".into()));
+    }
     let remote_ip_key = conn.remote_address().ip().to_string();
     let backend = SessionBackend::Quinn(conn);
     let mut guard = CloseOnDrop::new(backend);
@@ -1031,6 +1038,9 @@ pub async fn dial_host_pinned(
     host_addr: SocketAddr,
     expected_cert_fingerprint: Option<String>,
 ) -> Result<PendingClientTransport> {
+    if !private_session_ip(host_addr.ip()) {
+        return Err(OpenUUError::Wan("Public IP addresses are disabled".into()));
+    }
     init_crypto();
     let verifier = PinnedOrTofuVerifier {
         expected_fingerprint: expected_cert_fingerprint,
@@ -1105,6 +1115,12 @@ pub async fn dial_iroh_with_progress<F>(
 where
     F: FnMut(&str),
 {
+    if target_addr.relay_urls().next().is_some()
+        || target_addr.ip_addrs().any(|addr| !private_session_ip(addr.ip()))
+        || target_addr.ip_addrs().next().is_none()
+    {
+        return Err(OpenUUError::Wan("Only explicit private direct endpoints are permitted".into()));
+    }
     let direct_cnt = target_addr.ip_addrs().count();
     let ipv6_cnt = target_addr.ip_addrs().filter(|sa| sa.is_ipv6()).count();
     let relay_cnt = target_addr.relay_urls().count();
