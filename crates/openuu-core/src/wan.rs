@@ -286,7 +286,7 @@ pub fn is_lan_or_private_ip(ip: IpAddr) -> bool {
 pub fn local_private_ipv4s() -> Vec<Ipv4Addr> {
     let mut out = Vec::new();
     // 1. Fast UDP routing-table probe so the active default LAN IP stays prioritized first
-    for target in ["192.168.1.1:80", "10.0.0.1:80", "172.16.0.1:80", "223.5.5.5:53"] {
+    for target in ["192.168.1.1:80", "10.0.0.1:80", "172.16.0.1:80"] {
         if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
             if sock.connect(target).is_ok() {
                 if let Ok(SocketAddr::V4(local)) = sock.local_addr() {
@@ -590,51 +590,11 @@ impl ServerCertVerifier for InsecureRelayTlsVerifier {
 /// returning `RelayConfig`s for healthy relays (automatically disabling UDP 7842 QAD on Cloudflare
 /// Tunnel relays while preserving QAD on direct HK/VPS relays).
 async fn probe_reachable_relay_configs(
-    relays: &[RelayUrl],
-    allow_insecure_tls: bool,
-    auth_token: &str,
+    _relays: &[RelayUrl],
+    _allow_insecure_tls: bool,
+    _auth_token: &str,
 ) -> Vec<RelayConfig> {
-    if relays.is_empty() {
-        return Vec::new();
-    }
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_millis(3500))
-        .connect_timeout(Duration::from_millis(2500))
-        .danger_accept_invalid_certs(allow_insecure_tls)
-        .build()
-    else {
-        return relays
-            .iter()
-            .cloned()
-            .map(|u| build_relay_config(u, None, auth_token))
-            .collect();
-    };
-
-    let token_owned = auth_token.to_string();
-    let mut handles = Vec::with_capacity(relays.len());
-    for url in relays {
-        let client = client.clone();
-        let relay_url = url.clone();
-        let tok = token_owned.clone();
-        handles.push(tokio::spawn(async move {
-            let base = relay_url.to_string();
-            let ping_url = format!("{}/ping", base.trim_end_matches('/'));
-            match client.get(&ping_url).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    Some(build_relay_config(relay_url, Some(resp.headers()), &tok))
-                }
-                _ => None,
-            }
-        }));
-    }
-
-    let mut healthy = Vec::new();
-    for h in handles {
-        if let Ok(Some(cfg)) = h.await {
-            healthy.push(cfg);
-        }
-    }
-    healthy
+    Vec::new()
 }
 
 /// Concurrently probes custom `iroh-relay` URLs (`GET <relay>/ping`) with a short timeout,
@@ -907,13 +867,8 @@ pub fn build_coord_signing_message(
     }
 }
 
-fn build_http_client(allow_insecure_tls: bool) -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .connect_timeout(Duration::from_secs(4))
-        .danger_accept_invalid_certs(allow_insecure_tls)
-        .build()
-        .map_err(|e| OpenUUError::Wan(format!("http client init failed: {e}")))
+fn build_http_client(_allow_insecure_tls: bool) -> Result<reqwest::Client> {
+    Err(OpenUUError::Wan("HTTP coordination disabled in LAN-only build".into()))
 }
 
 pub async fn coord_register_heartbeat(
