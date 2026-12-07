@@ -49,18 +49,18 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/build-windows.ps1
-      - name: Package Windows app
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: Compress-Archive -Path build/OpenUU-Windows/* -DestinationPath "build/${{ matrix.artifact }}.zip"
+      # build-windows.ps1 already produces build/OpenUU-Windows-x64.zip (portable) and
+      # build/OpenUU-Windows-x64-Setup.exe (Inno Setup installer).
       - name: Attest build provenance
         uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
         with:
-          subject-path: build/${{ matrix.artifact }}.zip
+          subject-path: build/${{ matrix.artifact }}*
       - name: Upload build
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: ${{ matrix.artifact }}
-          path: build/${{ matrix.artifact }}.zip
+          path: |
+            build/${{ matrix.artifact }}.zip
+            build/${{ matrix.artifact }}-Setup.exe
           retention-days: 30
           if-no-files-found: error
