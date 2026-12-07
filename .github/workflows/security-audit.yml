@@ -1,7 +1,7 @@
 name: Security audit
 on:
   push:
-    branches: [security-hardening]
+    branches: [security-hardening, 'claude/**']
   workflow_dispatch:
 permissions:
   contents: read
@@ -21,7 +21,7 @@ jobs:
         # Exceptions are justified in security/audit-exceptions.md; keep both in sync.
         run: >-
           cargo audit --file "$GITHUB_WORKSPACE/Cargo.lock" --deny warnings
-          --ignore RUSTSEC-2026-0620 --ignore RUSTSEC-2023-0071 --ignore RUSTSEC-2026-0543
+          --ignore RUSTSEC-2026-0543
       - name: Audit separate web lockfile
         if: always()
         working-directory: ${{ runner.temp }}

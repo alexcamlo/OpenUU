@@ -1490,14 +1490,20 @@ pub unsafe extern "C" fn openuu_start_host(
         None
     };
     // Enforce the Host password policy in the core so every client (macOS, Windows, Android, CLI)
-    // gets it. A missing or weak password (e.g. a legacy 6-digit PIN) is replaced by a strong one,
-    // which is written back to `out_pin_buf`; the native apps already read it back and persist it.
-    let mut replaced_weak_pin = false;
+    // gets it. A weak password (e.g. a legacy 6-digit PIN) is rejected explicitly: the Host does
+    // not start. The macOS/Windows apps migrate stored weak passwords on load. A missing password
+    // gets a strong generated one, written back to `out_pin_buf`.
     let pin = match existing_pin {
         Some(p) if is_acceptable_host_password(&p) => p,
         Some(_) => {
-            replaced_weak_pin = true;
-            generate_pairing_pin()
+            emit_status(
+                on_status,
+                SendPtr::new(user_ctx),
+                &format!(
+                    "host not started: password rejected (must have at least {MIN_HOST_PASSWORD_LEN} characters and not be only digits)"
+                ),
+            );
+            return 0;
         }
         None => generate_pairing_pin(),
     };
@@ -1558,15 +1564,6 @@ pub unsafe extern "C" fn openuu_start_host(
         ctx,
         &format!("host listening on port {local_port} (LAN-only)"),
     );
-    if replaced_weak_pin {
-        emit_status(
-            on_status,
-            ctx,
-            &format!(
-                "host password replaced: passwords must have at least {MIN_HOST_PASSWORD_LEN} characters and not be only digits; a new strong password was generated"
-            ),
-        );
-    }
 
     // 1. Spawn LAN / Dual-Stack IPv6 Quinn accept loop (concurrent per-connection handshakes
     //    so stalled or race-abandoned peers never block accepting subsequent connections).
@@ -3965,88 +3962,34 @@ pub unsafe extern "C" fn openuu_free_string(ptr: *mut c_char) {
     }
 }
 
+// LAN-only build: Android wireless-ADB self-activation (and its `libadb` dependency, which pulled
+// vulnerable curve25519-dalek 4.x and rsa 0.9) has been removed. The FFI symbols are kept so the
+// Android JNI glue still links; they always report the feature as unavailable.
+const ADB_UNAVAILABLE: &str = "wireless ADB activation is not available in the LAN-only build";
+
+fn adb_unavailable_json(extra_field: &str) -> *mut c_char {
+    let json = format!(r#"{{"ok":false,"{extra_field}":"","error":"{ADB_UNAVAILABLE}"}}"#);
+    CString::new(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn openuu_adb_pair_json(
-    host: *const c_char,
-    pairing_port: u16,
-    pairing_code: *const c_char,
+    _host: *const c_char,
+    _pairing_port: u16,
+    _pairing_code: *const c_char,
 ) -> *mut c_char {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let host_str = if host.is_null() {
-            "127.0.0.1".to_string()
-        } else {
-            CStr::from_ptr(host).to_string_lossy().into_owned()
-        };
-        let code_str = if pairing_code.is_null() {
-            String::new()
-        } else {
-            CStr::from_ptr(pairing_code).to_string_lossy().into_owned()
-        };
-        let res = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt.block_on(crate::local_adb::pair_wireless_adb(
-                &host_str,
-                pairing_port,
-                &code_str,
-            )),
-            Err(e) => crate::local_adb::AdbPairResultJson {
-                ok: false,
-                guid: String::new(),
-                error: format!("tokio runtime init failed: {e}"),
-            },
-        };
-        let json = serde_json::to_string(&res).unwrap_or_else(|_| {
-            r#"{"ok":false,"guid":"","error":"json serialize failed"}"#.to_string()
-        });
-        CString::new(json)
-            .map(|s| s.into_raw())
-            .unwrap_or(std::ptr::null_mut())
-    }))
-    .unwrap_or(std::ptr::null_mut())
+    adb_unavailable_json("guid")
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn openuu_adb_exec_shell_json(
-    host: *const c_char,
-    connect_port: u16,
-    shell_cmd: *const c_char,
+    _host: *const c_char,
+    _connect_port: u16,
+    _shell_cmd: *const c_char,
 ) -> *mut c_char {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let host_str = if host.is_null() {
-            "127.0.0.1".to_string()
-        } else {
-            CStr::from_ptr(host).to_string_lossy().into_owned()
-        };
-        let cmd_str = if shell_cmd.is_null() {
-            String::new()
-        } else {
-            CStr::from_ptr(shell_cmd).to_string_lossy().into_owned()
-        };
-        let res = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt.block_on(crate::local_adb::exec_wireless_adb_shell(
-                &host_str,
-                connect_port,
-                &cmd_str,
-            )),
-            Err(e) => crate::local_adb::AdbShellResultJson {
-                ok: false,
-                output: String::new(),
-                error: format!("tokio runtime init failed: {e}"),
-            },
-        };
-        let json = serde_json::to_string(&res).unwrap_or_else(|_| {
-            r#"{"ok":false,"output":"","error":"json serialize failed"}"#.to_string()
-        });
-        CString::new(json)
-            .map(|s| s.into_raw())
-            .unwrap_or(std::ptr::null_mut())
-    }))
-    .unwrap_or(std::ptr::null_mut())
+    adb_unavailable_json("output")
 }
 
 #[cfg(test)]
@@ -4155,6 +4098,70 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn ffi_start_host_rejects_weak_password() {
+        let _guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let tmp_cfg = std::env::temp_dir().join("openuu-ffi-test-weakpw");
+            std::env::set_var("OPENUU_CONFIG_DIR", &tmp_cfg);
+            let name = CString::new("Weak-PW-Host").unwrap();
+            let rt = openuu_runtime_create(name.as_ptr());
+            assert!(!rt.is_null());
+
+            for weak in ["123456", "abc12", "99999999999"] {
+                let mut buf = [0 as c_char; 32];
+                for (i, b) in weak.bytes().enumerate() {
+                    buf[i] = b as c_char;
+                }
+                let port = openuu_start_host(
+                    rt,
+                    0,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    None,
+                    None,
+                    None,
+                    std::ptr::null_mut(),
+                );
+                assert_eq!(port, 0, "weak password {weak:?} must be rejected");
+            }
+
+            let mut buf = [0 as c_char; 32];
+            for (i, b) in "Strong-Pass-42".bytes().enumerate() {
+                buf[i] = b as c_char;
+            }
+            let port = openuu_start_host(
+                rt,
+                0,
+                buf.as_mut_ptr(),
+                buf.len(),
+                None,
+                None,
+                None,
+                std::ptr::null_mut(),
+            );
+            assert!(port > 0, "strong password must be accepted");
+            openuu_stop_host(rt);
+
+            // No password supplied: a strong one is generated and written back.
+            let mut buf = [0 as c_char; 32];
+            let port = openuu_start_host(
+                rt,
+                0,
+                buf.as_mut_ptr(),
+                buf.len(),
+                None,
+                None,
+                None,
+                std::ptr::null_mut(),
+            );
+            assert!(port > 0);
+            let generated = CStr::from_ptr(buf.as_ptr()).to_str().unwrap().to_string();
+            assert!(crate::identity::is_acceptable_host_password(&generated));
+            openuu_stop_host(rt);
+        }
     }
 
     #[test]
