@@ -46,10 +46,10 @@ where
 /// Multi-layer WAN & Relay configuration (supports CF Tunnel zero-IP relay, HK private server + public n0 fallback).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WanConfig {
-    /// Default cloud coordination server URL ("https://openuu.1kb.ren"), overridable in Settings.
+    /// Coordination server URL. Empty and ignored in the LAN-only build.
     #[serde(default = "default_coord_url")]
     pub coord_url: String,
-    /// Self-hosted / Cloudflare-Tunnel iroh-relay URL(s), comma-separated (defaults to "https://openuu-relay.1kb.ren").
+    /// Self-hosted / Cloudflare-Tunnel iroh-relay URL(s), comma-separated (empty and ignored in the LAN-only build).
     #[serde(default = "default_relay_url")]
     pub relay_url: String,
     /// Optional Bearer token sent to private `relay_url` (`Authorization: Bearer <token>`).

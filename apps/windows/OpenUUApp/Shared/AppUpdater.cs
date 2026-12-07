@@ -223,9 +223,9 @@ internal sealed class GithubAssetDto
 
 public sealed class AppUpdater : ObservableBase
 {
-    public const string GithubLatestApi = "https://api.github.com/repos/onekb/OpenUU/releases/latest";
-    public const string GithubReleasesListApi = "https://api.github.com/repos/onekb/OpenUU/releases?per_page=15";
-    public const string GithubReleasesPage = "https://github.com/onekb/OpenUU/releases/latest";
+    public const string GithubLatestApi = ""; // LAN-only build: updates disabled
+    public const string GithubReleasesListApi = "";
+    public const string GithubReleasesPage = "https://github.com/alexcamlo/OpenUU";
 
     private static readonly HttpClient SharedHttp = new()
     {
@@ -412,7 +412,7 @@ public sealed class AppUpdater : ObservableBase
         try
         {
             var activeChannel = Channel;
-            string coordBase = (CoordUrlProvider?.Invoke() ?? "https://openuu.1kb.ren").Trim().TrimEnd('/');
+            string coordBase = (CoordUrlProvider?.Invoke() ?? "").Trim().TrimEnd('/');
             var endpoints = new List<(string Url, bool IsList)>();
             if (!string.IsNullOrEmpty(coordBase))
             {

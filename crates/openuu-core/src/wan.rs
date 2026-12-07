@@ -506,10 +506,7 @@ pub(crate) fn is_cloudflare_no_qad_relay(
     }
     if let Some(host) = url.host_str() {
         let h = host.trim_end_matches('.').to_ascii_lowercase();
-        if h == "openuu-relay.1kb.ren"
-            || h.ends_with(".workers.dev")
-            || h.ends_with(".trycloudflare.com")
-        {
+        if h.ends_with(".workers.dev") || h.ends_with(".trycloudflare.com") {
             return true;
         }
     }
@@ -1117,7 +1114,7 @@ mod tests {
     #[test]
     fn ticket_filters_fake_ip_and_preserves_active_home_relay() {
         let id = DeviceIdentity::ephemeral("Test-Mac").unwrap();
-        let extra = parse_custom_relay_urls("https://openuu-relay.1kb.ren/");
+        let extra = parse_custom_relay_urls("https://relay.example.com/");
         let ticket = OpenUUTicket {
             v: 1,
             endpoint_id: id.endpoint_id_str(),
@@ -1154,7 +1151,7 @@ mod tests {
         no_relay_ticket.relay_urls.clear();
         let ep_fallback = no_relay_ticket.to_endpoint_addr(&extra).unwrap();
         let fallback_relays: Vec<String> = ep_fallback.relay_urls().map(|u| u.to_string()).collect();
-        assert_eq!(fallback_relays, vec!["https://openuu-relay.1kb.ren/"]);
+        assert_eq!(fallback_relays, vec!["https://relay.example.com/"]);
     }
 
     #[test]
@@ -1213,7 +1210,7 @@ mod tests {
 
     #[test]
     fn cloudflare_tunnel_relay_disables_doomed_qad_while_direct_vps_keeps_qad() {
-        let cf_url = RelayUrl::from_str("https://openuu-relay.1kb.ren/").unwrap();
+        let cf_url = RelayUrl::from_str("https://relay.example.workers.dev/").unwrap();
         let cf_cfg = build_relay_config(cf_url, None, "tok123");
         assert!(cf_cfg.quic.is_none());
         assert_eq!(cf_cfg.auth_token.as_deref(), Some("tok123"));

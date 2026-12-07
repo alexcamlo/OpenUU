@@ -255,8 +255,8 @@ final class AppState: ObservableObject {
     @Published var trustedPeers: [TrustedPeerModel] = []
     static let defaultRelayToken = "openuu-public-relay-fair-use"
 
-    @Published var wanCoordURL: String = "https://openuu.1kb.ren"
-    @Published var wanRelayURL: String = "https://openuu-relay.1kb.ren"
+    @Published var wanCoordURL: String = ""
+    @Published var wanRelayURL: String = ""
     @Published var wanRelayAuthToken: String = AppState.defaultRelayToken
     @Published var wanEnablePublicFallback: Bool = true
     @Published var wanAllowInsecureTLS: Bool = false
@@ -307,7 +307,7 @@ final class AppState: ObservableObject {
         OpenUULogger.shared.info("APP", "launched version=\(AppVersion.display) multiHost=true scheme=\(captureScheme.rawValue) fps=\(targetFPS)")
 
         updater.coordURLProvider = { [weak self] in
-            self?.wanCoordURL ?? "https://openuu.1kb.ren"
+            self?.wanCoordURL ?? ""
         }
         updater.onLog = { [weak self] msg in
             self?.statusLog = msg

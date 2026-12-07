@@ -121,10 +121,10 @@ public sealed class DiscoveredPeer
 public sealed class WanConfigModel : IEquatable<WanConfigModel>
 {
     [JsonPropertyName("coord_url")]
-    public string CoordUrl { get; set; } = "https://openuu.1kb.ren";
+    public string CoordUrl { get; set; } = "";
 
     [JsonPropertyName("relay_url")]
-    public string RelayUrl { get; set; } = "https://openuu-relay.1kb.ren";
+    public string RelayUrl { get; set; } = "";
 
     [JsonPropertyName("relay_auth_token")]
     public string? RelayAuthToken { get; set; } = "openuu-public-relay-fair-use";

@@ -1709,8 +1709,8 @@ public partial class MainWindow : Window
 
     private void ResetPublicWanBtn_Click(object sender, RoutedEventArgs e)
     {
-        _state.WanCoordUrl = "https://openuu.1kb.ren";
-        _state.WanRelayUrl = "https://openuu-relay.1kb.ren";
+        _state.WanCoordUrl = "";
+        _state.WanRelayUrl = "";
         _state.WanRelayAuthToken = AppState.DefaultRelayToken;
         _state.WanEnablePublicFallback = true;
         _state.WanAllowInsecureTls = false;

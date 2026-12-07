@@ -473,14 +473,14 @@ public sealed class AppState : ObservableBase, IDisposable
         private set => SetField(ref _hostLinkBadge, value);
     }
 
-    private string _wanCoordUrl = "https://openuu.1kb.ren";
+    private string _wanCoordUrl = "";
     public string WanCoordUrl
     {
         get => _wanCoordUrl;
         set => SetField(ref _wanCoordUrl, value);
     }
 
-    private string _wanRelayUrl = "https://openuu-relay.1kb.ren";
+    private string _wanRelayUrl = "";
     public string WanRelayUrl
     {
         get => _wanRelayUrl;
