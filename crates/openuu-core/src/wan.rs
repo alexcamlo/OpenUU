@@ -716,23 +716,60 @@ struct FailureWindow {
     locked_until: Option<Instant>,
 }
 
-/// Protects WAN/LAN Host against brute-force PIN guessing:
-/// - Max 5 failed attempts within 10 minutes per peer key/IP -> 10-minute lockout.
-#[derive(Default, Clone)]
+/// Protects the Host against brute-force password guessing:
+/// - Max 5 failed attempts within 10 minutes per source (remote IP or peer key) -> 10-minute lockout.
+/// - Host-wide budget: max 20 failed attempts within 10 minutes from *any* source -> 10-minute
+///   lockout for every unauthenticated source. Source keys are cheap to rotate (fresh iroh keys,
+///   self-assigned link-local IPv6 addresses), so the per-source limit alone does not bound guessing.
+///   Peers that authenticate with a verified trusted key are not subject to this limiter.
+#[derive(Clone)]
 pub struct PinRateLimiter {
     entries: Arc<Mutex<HashMap<String, FailureWindow>>>,
+    global: Arc<Mutex<FailureWindow>>,
+}
+
+impl Default for PinRateLimiter {
+    fn default() -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(HashMap::new())),
+            global: Arc::new(Mutex::new(FailureWindow {
+                failures: 0,
+                first_failure_at: Instant::now(),
+                locked_until: None,
+            })),
+        }
+    }
 }
 
 impl PinRateLimiter {
     const MAX_FAILURES: u32 = 5;
+    const GLOBAL_MAX_FAILURES: u32 = 20;
     const WINDOW: Duration = Duration::from_secs(600);
     const LOCKOUT: Duration = Duration::from_secs(600);
 
+    fn lock_entries(&self) -> std::sync::MutexGuard<'_, HashMap<String, FailureWindow>> {
+        // Fail closed on poisoning: keep using the recorded state instead of resetting it.
+        self.entries.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_global(&self) -> std::sync::MutexGuard<'_, FailureWindow> {
+        self.global.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Returns `Err(wait_secs)` if this source, or the Host as a whole, is currently locked out.
     pub fn check_allowed(&self, source_key: &str) -> std::result::Result<(), u64> {
-        let Ok(mut guard) = self.entries.lock() else {
-            return Ok(());
-        };
         let now = Instant::now();
+        {
+            let mut g = self.lock_global();
+            if let Some(until) = g.locked_until {
+                if now < until {
+                    return Err((until - now).as_secs().max(1));
+                }
+                g.failures = 0;
+                g.locked_until = None;
+            }
+        }
+        let mut guard = self.lock_entries();
         if let Some(entry) = guard.get_mut(source_key) {
             if let Some(until) = entry.locked_until {
                 if now < until {
@@ -747,10 +784,21 @@ impl PinRateLimiter {
     }
 
     pub fn record_failure(&self, source_key: &str) -> (u32, Option<u64>) {
-        let Ok(mut guard) = self.entries.lock() else {
-            return (1, None);
-        };
         let now = Instant::now();
+        let global_locked = {
+            let mut g = self.lock_global();
+            if now.duration_since(g.first_failure_at) > Self::WINDOW && g.locked_until.is_none() {
+                g.failures = 0;
+                g.first_failure_at = now;
+            }
+            g.failures += 1;
+            if g.failures >= Self::GLOBAL_MAX_FAILURES && g.locked_until.is_none() {
+                g.locked_until = Some(now + Self::LOCKOUT);
+            }
+            g.locked_until.map(|u| now < u).unwrap_or(false)
+        };
+
+        let mut guard = self.lock_entries();
         // Prune stale entries when map grows
         if guard.len() > 512 {
             guard.retain(|_, v| {
@@ -775,15 +823,62 @@ impl PinRateLimiter {
             let until = now + Self::LOCKOUT;
             entry.locked_until = Some(until);
             (entry.failures, Some(Self::LOCKOUT.as_secs()))
+        } else if global_locked {
+            (entry.failures, Some(Self::LOCKOUT.as_secs()))
         } else {
             (entry.failures, None)
         }
     }
 
+    /// Clears the per-source counter. The host-wide budget is deliberately not reset by a
+    /// success, so interleaving one valid login does not refill an attacker's guess budget.
     pub fn record_success(&self, source_key: &str) {
-        if let Ok(mut guard) = self.entries.lock() {
-            guard.remove(source_key);
+        self.lock_entries().remove(source_key);
+    }
+}
+
+#[cfg(test)]
+mod pin_rate_limiter_tests {
+    use super::PinRateLimiter;
+
+    #[test]
+    fn per_source_lockout_after_five_failures() {
+        let l = PinRateLimiter::default();
+        for _ in 0..4 {
+            assert!(l.check_allowed("10.0.0.2").is_ok());
+            assert!(l.record_failure("10.0.0.2").1.is_none());
         }
+        assert!(l.record_failure("10.0.0.2").1.is_some());
+        assert!(l.check_allowed("10.0.0.2").is_err());
+        assert!(
+            l.check_allowed("10.0.0.3").is_ok(),
+            "other sources unaffected below global budget"
+        );
+    }
+
+    #[test]
+    fn global_budget_blocks_rotating_sources() {
+        let l = PinRateLimiter::default();
+        // An attacker rotating source keys never trips the per-source limit...
+        for i in 0..PinRateLimiter::GLOBAL_MAX_FAILURES {
+            let key = format!("fe80::{i:x}");
+            assert!(l.check_allowed(&key).is_ok());
+            l.record_failure(&key);
+        }
+        // ...but the host-wide budget now blocks every unauthenticated source, including fresh ones.
+        assert!(l.check_allowed("fe80::ffff").is_err());
+        assert!(l.check_allowed("192.168.1.50").is_err());
+    }
+
+    #[test]
+    fn success_does_not_refill_global_budget() {
+        let l = PinRateLimiter::default();
+        for i in 0..(PinRateLimiter::GLOBAL_MAX_FAILURES - 1) {
+            l.record_failure(&format!("k{i}"));
+        }
+        l.record_success("k0");
+        l.record_failure("fresh");
+        assert!(l.check_allowed("another").is_err());
     }
 }
 
