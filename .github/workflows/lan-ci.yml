@@ -13,10 +13,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Apple silicon. GitHub's arm64 macOS pool is often out of capacity; the Intel
-          # job below is a fallback (runs on Apple silicon Macs through Rosetta 2).
-          - os: macos-15
-            artifact: OpenUU-macOS-arm64
+          # macOS is built on Intel: every macos-15 (arm64) job on this fork has been cancelled
+          # with "job was not acquired by Runner of type hosted" (pool capacity). The x86_64 app
+          # runs on Apple silicon through Rosetta 2. Re-add `macos-15` / OpenUU-macOS-arm64 when
+          # that pool is usable again.
           - os: macos-15-intel
             artifact: OpenUU-macOS-x86_64
           - os: windows-2022
