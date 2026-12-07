@@ -1,9 +1,9 @@
 name: LAN hardening CI
 on:
   push:
-    branches: [security-hardening]
+    branches: [security-hardening, 'claude/**']
   pull_request:
-    branches: [main]
+    branches: [main, security-hardening]
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,9 +12,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-2022]
+        include:
+          # Apple silicon. GitHub's arm64 macOS pool is often out of capacity; the Intel
+          # job below is a fallback (runs on Apple silicon Macs through Rosetta 2).
+          - os: macos-15
+            artifact: OpenUU-macOS-arm64
+          - os: macos-15-intel
+            artifact: OpenUU-macOS-x86_64
+          - os: windows-2022
+            artifact: OpenUU-Windows-x64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -28,7 +40,27 @@ jobs:
       - name: Build macOS
         if: runner.os == 'macOS'
         run: bash scripts/build-macos.sh
+      - name: Package macOS app
+        if: runner.os == 'macOS'
+        run: |
+          lipo -info build/OpenUU.app/Contents/MacOS/OpenUU
+          ditto -c -k --keepParent build/OpenUU.app "build/${{ matrix.artifact }}.zip"
       - name: Build Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/build-windows.ps1
+      - name: Package Windows app
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path build/OpenUU-Windows/* -DestinationPath "build/${{ matrix.artifact }}.zip"
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@96278af6caaf10aea03fd8d33a09a777ca52d62f # v3.2.0
+        with:
+          subject-path: build/${{ matrix.artifact }}.zip
+      - name: Upload build
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: build/${{ matrix.artifact }}.zip
+          retention-days: 30
+          if-no-files-found: error
