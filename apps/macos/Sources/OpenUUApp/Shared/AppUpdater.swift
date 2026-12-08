@@ -180,9 +180,9 @@ private struct GithubAssetDTO: Decodable {
 
 @MainActor
 final class AppUpdater: NSObject, ObservableObject {
-    static let githubLatestAPI = "https://api.github.com/repos/onekb/OpenUU/releases/latest"
-    static let githubReleasesListAPI = "https://api.github.com/repos/onekb/OpenUU/releases?per_page=15"
-    static let githubReleasesPage = "https://github.com/onekb/OpenUU/releases/latest"
+    static let githubLatestAPI = ""  // LAN-only build: updates disabled
+    static let githubReleasesListAPI = ""
+    static let githubReleasesPage = "https://github.com/alexcamlo/OpenUU"
 
     private enum PrefKey {
         static let checkPolicy = "openuu.updater.policy"
@@ -339,7 +339,7 @@ final class AppUpdater: NSObject, ObservableObject {
         defer { isChecking = false }
 
         let activeChannel = channel
-        let coordBase = (coordURLProvider?() ?? "https://openuu.1kb.ren")
+        let coordBase = (coordURLProvider?() ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
 

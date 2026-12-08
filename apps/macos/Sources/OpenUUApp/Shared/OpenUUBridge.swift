@@ -274,9 +274,25 @@ final class OpenUUBridge: @unchecked Sendable {
         }
     }
 
+    /// Strong default host password (8 chars, unambiguous alphabet, system CSPRNG, never all digits).
+    /// Mirrors the Rust core policy: the core rejects passwords shorter than 8 or digits-only.
+    static func generateStrongPassword() -> String {
+        let charset = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
+        var rng = SystemRandomNumberGenerator()
+        while true {
+            let code = String((0..<8).map { _ in charset.randomElement(using: &rng)! })
+            if !code.allSatisfy({ $0.isASCII && $0.isNumber }) { return code }
+        }
+    }
+
+    static func isAcceptableHostPassword(_ password: String?) -> Bool {
+        let p = (password ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return p.count >= 8 && !p.allSatisfy({ $0.isASCII && $0.isNumber })
+    }
+
     func generateAccessCode(strongAlphanumeric: Bool) -> String {
         guard let cstr = openuu_generate_access_code(strongAlphanumeric) else {
-            return String(format: "%06d", Int.random(in: 0...999999))
+            return Self.generateStrongPassword()
         }
         defer { openuu_free_string(cstr) }
         return String(cString: cstr)

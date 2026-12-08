@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -222,14 +223,34 @@ public sealed unsafe class OpenUUBridge : IDisposable
         }
     }
 
+    /// <summary>
+    /// Strong default host password (8 chars, unambiguous alphabet, CSPRNG, never all digits).
+    /// Mirrors the Rust core policy: the core rejects passwords shorter than 8 or digits-only.
+    /// </summary>
+    public static string GenerateStrongPassword()
+    {
+        const string charset = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+        while (true)
+        {
+            string code = System.Security.Cryptography.RandomNumberGenerator.GetString(charset, 8);
+            if (!code.All(char.IsDigit)) return code;
+        }
+    }
+
+    public static bool IsAcceptableHostPassword(string? password)
+    {
+        string p = (password ?? string.Empty).Trim();
+        return p.Length >= 8 && !p.All(char.IsDigit);
+    }
+
     public string GenerateAccessCode(bool strongAlphanumeric)
     {
         IntPtr ptr = OpenUUNativeMethods.openuu_generate_access_code(strongAlphanumeric);
         if (ptr == IntPtr.Zero)
-            return Random.Shared.Next(0, 1_000_000).ToString("D6");
+            return GenerateStrongPassword();
         try
         {
-            return Marshal.PtrToStringUTF8(ptr) ?? Random.Shared.Next(0, 1_000_000).ToString("D6");
+            return Marshal.PtrToStringUTF8(ptr) ?? GenerateStrongPassword();
         }
         finally
         {

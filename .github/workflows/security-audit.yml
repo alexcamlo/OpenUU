@@ -1,7 +1,7 @@
 name: Security audit
 on:
   push:
-    branches: [security-hardening]
+    branches: [security-hardening, 'claude/**']
   workflow_dispatch:
 permissions:
   contents: read
@@ -10,7 +10,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - name: Install pinned RustSec scanner
@@ -18,16 +18,21 @@ jobs:
         run: cargo install cargo-audit --version 0.22.2 --locked
       - name: Audit workspace lockfile
         working-directory: ${{ runner.temp }}
-        run: cargo audit --file "$GITHUB_WORKSPACE/Cargo.lock" --deny warnings
+        # Exceptions are justified in security/audit-exceptions.md; keep both in sync.
+        run: >-
+          cargo audit --file "$GITHUB_WORKSPACE/Cargo.lock" --deny warnings
+          --ignore RUSTSEC-2026-0543
       - name: Audit separate web lockfile
         if: always()
         working-directory: ${{ runner.temp }}
-        run: cargo audit --file "$GITHUB_WORKSPACE/crates/openuu-web/Cargo.lock" --deny warnings
+        run: >-
+          cargo audit --file "$GITHUB_WORKSPACE/crates/openuu-web/Cargo.lock" --deny warnings
+          --ignore RUSTSEC-2026-0543 --ignore RUSTSEC-2024-0436
   dotnet:
     runs-on: windows-2022
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - name: Audit direct and transitive NuGet packages
@@ -41,7 +46,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - name: Install pinned static scanner

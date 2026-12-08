@@ -19,8 +19,9 @@ use tokio::sync::watch;
 
 use crate::discovery::DiscoveryService;
 use crate::identity::{
-    generate_pairing_pin, generate_strong_access_code, normalize_device_code, now_epoch_ms,
-    DeviceIdentity, TrustedPeer, WanConfig,
+    generate_pairing_pin, generate_strong_access_code, is_acceptable_host_password,
+    normalize_device_code, now_epoch_ms, DeviceIdentity, TrustedPeer, WanConfig,
+    MIN_HOST_PASSWORD_LEN,
 };
 use crate::protocol::{pb, AudioCodec, AudioFrame, VideoCodec, VideoFrame, MAX_AUDIO_FRAME_LEN};
 use crate::transport::{
@@ -1460,6 +1461,9 @@ pub unsafe extern "C" fn openuu_generate_access_code(strong_alphanumeric: bool) 
         .unwrap_or(std::ptr::null_mut())
 }
 
+/// Hard-disabled in the LAN-only build; see `openuu_start_host`.
+const HOST_IROH_LISTENER_ENABLED: bool = false;
+
 #[no_mangle]
 pub unsafe extern "C" fn openuu_start_host(
     rt: *mut OpenUURuntime,
@@ -1485,7 +1489,24 @@ pub unsafe extern "C" fn openuu_start_host(
     } else {
         None
     };
-    let pin = existing_pin.unwrap_or_else(generate_pairing_pin);
+    // Enforce the Host password policy in the core so every client (macOS, Windows, Android, CLI)
+    // gets it. A weak password (e.g. a legacy 6-digit PIN) is rejected explicitly: the Host does
+    // not start. The macOS/Windows apps migrate stored weak passwords on load. A missing password
+    // gets a strong generated one, written back to `out_pin_buf`.
+    let pin = match existing_pin {
+        Some(p) if is_acceptable_host_password(&p) => p,
+        Some(_) => {
+            emit_status(
+                on_status,
+                SendPtr::new(user_ctx),
+                &format!(
+                    "host not started: password rejected (must have at least {MIN_HOST_PASSWORD_LEN} characters and not be only digits)"
+                ),
+            );
+            return 0;
+        }
+        None => generate_pairing_pin(),
+    };
     if !out_pin_buf.is_null() && out_pin_buf_len > pin.len() {
         let bytes = pin.as_bytes();
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_pin_buf as *mut u8, bytes.len());
@@ -1527,8 +1548,9 @@ pub unsafe extern "C" fn openuu_start_host(
                 &id_snap.device_name,
                 std::env::consts::OS,
                 local_port,
-                &id_snap.device_code,
-                &id_snap.endpoint_id_str(),
+                // LAN-only: do not advertise the WAN device code or iroh endpoint id.
+                "",
+                "",
             );
         }
     }
@@ -1540,10 +1562,7 @@ pub unsafe extern "C" fn openuu_start_host(
     emit_status(
         on_status,
         ctx,
-        &format!(
-            "host listening on port {local_port} | 设备码: {} (PIN: {pin})",
-            id_snap.formatted_device_code()
-        ),
+        &format!("host listening on port {local_port} (LAN-only)"),
     );
 
     // 1. Spawn LAN / Dual-Stack IPv6 Quinn accept loop (concurrent per-connection handshakes
@@ -1628,8 +1647,11 @@ pub unsafe extern "C" fn openuu_start_host(
     });
 
     // 2. Spawn WAN Iroh P2P/Relay Endpoint + HK Coordinator Heartbeat loop (only when bind_port > 0, i.e. real app/CLI host)
+    // LAN-only build: the iroh endpoint is NOT started on the Host. It would listen on every
+    // interface, and its brute-force limiter was keyed by the peer's freely rotatable iroh key.
+    // Native clients reach the Host over direct private-network QUIC (the accept loop above).
     rt.stop_host_wan_signal_and_release_lease();
-    if bind_port > 0 {
+    if bind_port > 0 && HOST_IROH_LISTENER_ENABLED {
         let (stop_tx, mut stop_rx) = watch::channel(false);
         if let Ok(mut tx_guard) = rt.host_stop_tx.lock() {
             *tx_guard = Some(stop_tx);
@@ -2463,7 +2485,12 @@ unsafe fn openuu_connect_smart_inner(
                     }
                 }
             }
-            if target_ep_addr.is_none() && !tp.endpoint_id.is_empty() {
+            // LAN-only: a peer saved from a direct `ip:port` connection also records its verified
+            // endpoint id. Prefer the direct QUIC address; an id-only iroh target has no usable
+            // path now that relays and address lookup are disabled.
+            let has_direct_ticket =
+                !tp.last_ticket.is_empty() && !tp.last_ticket.starts_with(TICKET_PREFIX);
+            if target_ep_addr.is_none() && !tp.endpoint_id.is_empty() && !has_direct_ticket {
                 if let Ok(pk) = PublicKey::from_str(&tp.endpoint_id) {
                     let addrs: Vec<TransportAddr> = extra_relays
                         .iter()
@@ -3935,88 +3962,34 @@ pub unsafe extern "C" fn openuu_free_string(ptr: *mut c_char) {
     }
 }
 
+// LAN-only build: Android wireless-ADB self-activation (and its `libadb` dependency, which pulled
+// vulnerable curve25519-dalek 4.x and rsa 0.9) has been removed. The FFI symbols are kept so the
+// Android JNI glue still links; they always report the feature as unavailable.
+const ADB_UNAVAILABLE: &str = "wireless ADB activation is not available in the LAN-only build";
+
+fn adb_unavailable_json(extra_field: &str) -> *mut c_char {
+    let json = format!(r#"{{"ok":false,"{extra_field}":"","error":"{ADB_UNAVAILABLE}"}}"#);
+    CString::new(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn openuu_adb_pair_json(
-    host: *const c_char,
-    pairing_port: u16,
-    pairing_code: *const c_char,
+    _host: *const c_char,
+    _pairing_port: u16,
+    _pairing_code: *const c_char,
 ) -> *mut c_char {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let host_str = if host.is_null() {
-            "127.0.0.1".to_string()
-        } else {
-            CStr::from_ptr(host).to_string_lossy().into_owned()
-        };
-        let code_str = if pairing_code.is_null() {
-            String::new()
-        } else {
-            CStr::from_ptr(pairing_code).to_string_lossy().into_owned()
-        };
-        let res = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt.block_on(crate::local_adb::pair_wireless_adb(
-                &host_str,
-                pairing_port,
-                &code_str,
-            )),
-            Err(e) => crate::local_adb::AdbPairResultJson {
-                ok: false,
-                guid: String::new(),
-                error: format!("tokio runtime init failed: {e}"),
-            },
-        };
-        let json = serde_json::to_string(&res).unwrap_or_else(|_| {
-            r#"{"ok":false,"guid":"","error":"json serialize failed"}"#.to_string()
-        });
-        CString::new(json)
-            .map(|s| s.into_raw())
-            .unwrap_or(std::ptr::null_mut())
-    }))
-    .unwrap_or(std::ptr::null_mut())
+    adb_unavailable_json("guid")
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn openuu_adb_exec_shell_json(
-    host: *const c_char,
-    connect_port: u16,
-    shell_cmd: *const c_char,
+    _host: *const c_char,
+    _connect_port: u16,
+    _shell_cmd: *const c_char,
 ) -> *mut c_char {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let host_str = if host.is_null() {
-            "127.0.0.1".to_string()
-        } else {
-            CStr::from_ptr(host).to_string_lossy().into_owned()
-        };
-        let cmd_str = if shell_cmd.is_null() {
-            String::new()
-        } else {
-            CStr::from_ptr(shell_cmd).to_string_lossy().into_owned()
-        };
-        let res = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt.block_on(crate::local_adb::exec_wireless_adb_shell(
-                &host_str,
-                connect_port,
-                &cmd_str,
-            )),
-            Err(e) => crate::local_adb::AdbShellResultJson {
-                ok: false,
-                output: String::new(),
-                error: format!("tokio runtime init failed: {e}"),
-            },
-        };
-        let json = serde_json::to_string(&res).unwrap_or_else(|_| {
-            r#"{"ok":false,"output":"","error":"json serialize failed"}"#.to_string()
-        });
-        CString::new(json)
-            .map(|s| s.into_raw())
-            .unwrap_or(std::ptr::null_mut())
-    }))
-    .unwrap_or(std::ptr::null_mut())
+    adb_unavailable_json("output")
 }
 
 #[cfg(test)]
@@ -4125,6 +4098,70 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base_tmp);
+    }
+
+    #[test]
+    fn ffi_start_host_rejects_weak_password() {
+        let _guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let tmp_cfg = std::env::temp_dir().join("openuu-ffi-test-weakpw");
+            std::env::set_var("OPENUU_CONFIG_DIR", &tmp_cfg);
+            let name = CString::new("Weak-PW-Host").unwrap();
+            let rt = openuu_runtime_create(name.as_ptr());
+            assert!(!rt.is_null());
+
+            for weak in ["123456", "abc12", "99999999999"] {
+                let mut buf = [0 as c_char; 32];
+                for (i, b) in weak.bytes().enumerate() {
+                    buf[i] = b as c_char;
+                }
+                let port = openuu_start_host(
+                    rt,
+                    0,
+                    buf.as_mut_ptr(),
+                    buf.len(),
+                    None,
+                    None,
+                    None,
+                    std::ptr::null_mut(),
+                );
+                assert_eq!(port, 0, "weak password {weak:?} must be rejected");
+            }
+
+            let mut buf = [0 as c_char; 32];
+            for (i, b) in "Strong-Pass-42".bytes().enumerate() {
+                buf[i] = b as c_char;
+            }
+            let port = openuu_start_host(
+                rt,
+                0,
+                buf.as_mut_ptr(),
+                buf.len(),
+                None,
+                None,
+                None,
+                std::ptr::null_mut(),
+            );
+            assert!(port > 0, "strong password must be accepted");
+            openuu_stop_host(rt);
+
+            // No password supplied: a strong one is generated and written back.
+            let mut buf = [0 as c_char; 32];
+            let port = openuu_start_host(
+                rt,
+                0,
+                buf.as_mut_ptr(),
+                buf.len(),
+                None,
+                None,
+                None,
+                std::ptr::null_mut(),
+            );
+            assert!(port > 0);
+            let generated = CStr::from_ptr(buf.as_ptr()).to_str().unwrap().to_string();
+            assert!(crate::identity::is_acceptable_host_password(&generated));
+            openuu_stop_host(rt);
+        }
     }
 
     #[test]
@@ -4763,6 +4800,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "LAN-only build: the Host no longer starts an iroh endpoint"]
     fn ffi_shared_iroh_host_accepts_wan_after_sibling_probe_and_client_activity() {
         let _guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let suffix = now_epoch_ms();
@@ -4944,6 +4982,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "LAN-only build: the Host no longer starts an iroh endpoint"]
     fn ffi_smart_connect_multipath_race_keeps_single_stable_session() {
         let _guard = FFI_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let suffix = uuid::Uuid::new_v4().to_string();
@@ -5374,109 +5413,14 @@ mod tests {
             assert!(received, "host must receive LAN control message from real client");
             openuu_disconnect(client_rt);
 
-            // 2. WAN Iroh: Hold open a Phase 1 Iroh transport that NEVER sends `Hello`
-            let mut host_ep = None;
-            for _ in 0..80 {
-                if let Some(ep) = (&*host_rt).shared_iroh.current_live_endpoint() {
-                    host_ep = Some(ep);
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            let host_ep = host_ep.expect("host iroh endpoint must bind");
-            let host_id = (&*host_rt).snapshot_identity();
-            let iroh_direct_addrs: Vec<SocketAddr> = host_ep
-                .bound_sockets()
-                .into_iter()
-                .map(|sa| {
-                    if sa.ip().is_unspecified() {
-                        match sa {
-                            SocketAddr::V4(v4) => SocketAddr::new(
-                                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                                v4.port(),
-                            ),
-                            SocketAddr::V6(v6) => SocketAddr::new(
-                                std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-                                v6.port(),
-                            ),
-                        }
-                    } else {
-                        sa
-                    }
-                })
-                .collect();
-            let iroh_ticket = OpenUUTicket {
-                v: 1,
-                endpoint_id: host_id.endpoint_id_str(),
-                device_id: host_id.device_id.clone(),
-                device_name: host_id.device_name.clone(),
-                device_code: host_id.device_code.clone(),
-                relay_urls: Vec::new(),
-                direct_addrs: iroh_direct_addrs,
-                lan_quic_port: 0,
-                cert_fingerprint: host_id.cert_fingerprint.clone(),
-            };
-            let iroh_ep_addr = iroh_ticket.to_endpoint_addr(&[]).unwrap();
-
-            let (_stalled_iroh, _stalled_lease) = (&*client_rt)
-                .tokio_rt
-                .block_on(async {
-                    let (ep, lease) = acquire_shared_iroh_for_client(
-                        &(&*client_rt).shared_iroh,
-                        &(&*client_rt).identity,
-                    )
-                    .await
-                    .unwrap();
-                    let pending = dial_iroh_with_progress(&ep, iroh_ep_addr, |_| {})
-                        .await
-                        .expect("stalled Iroh Phase 1 dial must succeed");
-                    (pending, lease)
-                });
-
-            std::thread::sleep(Duration::from_millis(80));
-
-            let ticket_c = CString::new(iroh_ticket.encode().unwrap()).unwrap();
-            assert_eq!(
-                openuu_connect_smart(
-                    client_rt,
-                    ticket_c.as_ptr(),
-                    0,
-                    pin_c.as_ptr(),
-                    None,
-                    None,
-                    None,
-                    std::ptr::null_mut(),
-                ),
-                0
-            );
-
-            let wan_msg_c = CString::new("unblocked-wan-peer").unwrap();
-            let mut wan_sent = false;
-            for _ in 0..40 {
-                if openuu_send_text_commit(client_rt, 56, wan_msg_c.as_ptr()) == 0 {
-                    wan_sent = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            // 2. LAN-only build: the Host must never bring up an iroh endpoint (it would listen on
+            //    every interface and its limiter was keyed by rotatable iroh keys).
+            std::thread::sleep(Duration::from_millis(1500));
             assert!(
-                wan_sent,
-                "WAN Iroh client must connect quickly even while a half-open Iroh peer stalls before Hello"
+                (&*host_rt).shared_iroh.current_live_endpoint().is_none(),
+                "LAN-only Host must not bind an iroh endpoint"
             );
 
-            let mut wan_received = false;
-            for _ in 0..8 {
-                if let Ok(ev) = h_ctrl_rx.recv_timeout(Duration::from_millis(300)) {
-                    if ev.contains("unblocked-wan-peer") {
-                        wan_received = true;
-                        break;
-                    }
-                }
-            }
-            assert!(wan_received, "host must receive WAN control message from real client");
-
-            drop(_stalled_iroh);
-            drop(_stalled_lease);
             drop(_stalled_lan);
             openuu_disconnect(client_rt);
             openuu_stop_host(host_rt);

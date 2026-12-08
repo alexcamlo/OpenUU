@@ -16,7 +16,7 @@
 
 #define MyAppName "OpenUU"
 #define MyAppPublisher "OpenUU"
-#define MyAppURL "https://openuu.1kb.ren"
+#define MyAppURL "https://github.com/alexcamlo/OpenUU"
 #define MyAppExeName "OpenUU.exe"
 
 [Setup]
@@ -26,8 +26,8 @@ AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} v{#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
-AppSupportURL=https://github.com/onekb/OpenUU/issues
-AppUpdatesURL=https://github.com/onekb/OpenUU/releases/latest
+AppSupportURL=https://github.com/alexcamlo/OpenUU/issues
+AppUpdatesURL=https://github.com/alexcamlo/OpenUU
 DefaultDirName={autopf}\{#MyAppName}
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin

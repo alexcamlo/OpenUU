@@ -46,10 +46,10 @@ where
 /// Multi-layer WAN & Relay configuration (supports CF Tunnel zero-IP relay, HK private server + public n0 fallback).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WanConfig {
-    /// Default cloud coordination server URL ("https://openuu.1kb.ren"), overridable in Settings.
+    /// Coordination server URL. Empty and ignored in the LAN-only build.
     #[serde(default = "default_coord_url")]
     pub coord_url: String,
-    /// Self-hosted / Cloudflare-Tunnel iroh-relay URL(s), comma-separated (defaults to "https://openuu-relay.1kb.ren").
+    /// Self-hosted / Cloudflare-Tunnel iroh-relay URL(s), comma-separated (empty and ignored in the LAN-only build).
     #[serde(default = "default_relay_url")]
     pub relay_url: String,
     /// Optional Bearer token sent to private `relay_url` (`Authorization: Bearer <token>`).
@@ -429,18 +429,35 @@ pub fn now_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Minimum accepted length for a Host access password.
+pub const MIN_HOST_PASSWORD_LEN: usize = 8;
+
+/// Host access passwords must have at least [`MIN_HOST_PASSWORD_LEN`] characters and must not be
+/// purely numeric (the former 6-digit PIN default had only 10^6 possibilities).
+pub fn is_acceptable_host_password(password: &str) -> bool {
+    let p = password.trim();
+    p.chars().count() >= MIN_HOST_PASSWORD_LEN && !p.chars().all(|c| c.is_ascii_digit())
+}
+
+/// Default Host access password. Historically a 6-digit numeric PIN; now always a strong
+/// CSPRNG-generated code (see [`generate_strong_access_code`]). The name is kept for API stability.
 pub fn generate_pairing_pin() -> String {
-    let mut rng = rand::thread_rng();
-    format!("{:06}", rng.gen_range(0..1_000_000))
+    generate_strong_access_code()
 }
 
 /// Generates an 8-character unambiguous alphanumeric password suitable for WAN remote access.
 pub fn generate_strong_access_code() -> String {
     const CHARSET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
     let mut rng = rand::thread_rng();
-    (0..8)
-        .map(|_| CHARSET[rng.gen_range(0..CHARSET.len())] as char)
-        .collect()
+    loop {
+        let code: String = (0..MIN_HOST_PASSWORD_LEN)
+            .map(|_| CHARSET[rng.gen_range(0..CHARSET.len())] as char)
+            .collect();
+        // Rare (~1.5e-5) all-digit draws would violate the password policy; redraw.
+        if !code.chars().all(|c| c.is_ascii_digit()) {
+            return code;
+        }
+    }
 }
 
 /// Deterministically derives a 9-digit numeric device code (`100000000`..=`999999999`) from a 32-byte Ed25519 public key.
@@ -540,4 +557,33 @@ fn default_hostname() -> String {
                 "OpenUU-Mac".to_string()
             }
         })
+}
+
+#[cfg(test)]
+mod password_policy_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_short_and_numeric_passwords() {
+        assert!(!is_acceptable_host_password(""));
+        assert!(!is_acceptable_host_password("123456"));
+        assert!(!is_acceptable_host_password("12345678901234"));
+        assert!(!is_acceptable_host_password("abc1234"));
+        assert!(!is_acceptable_host_password("  abc12  "));
+    }
+
+    #[test]
+    fn accepts_strong_passwords() {
+        assert!(is_acceptable_host_password("abcd1234"));
+        assert!(is_acceptable_host_password("correct horse battery"));
+        assert!(is_acceptable_host_password("ÁrbolVerde"));
+    }
+
+    #[test]
+    fn generated_defaults_satisfy_policy() {
+        for _ in 0..200 {
+            assert!(is_acceptable_host_password(&generate_pairing_pin()));
+            assert!(is_acceptable_host_password(&generate_strong_access_code()));
+        }
+    }
 }

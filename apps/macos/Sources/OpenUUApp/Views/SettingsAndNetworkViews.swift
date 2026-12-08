@@ -277,14 +277,14 @@ struct NetworkAndLogsView: View {
                     HStack {
                         Text(L10n.t("net.coord_label"))
                             .frame(width: 144, alignment: .leading)
-                        TextField("https://openuu.1kb.ren", text: $state.wanCoordURL)
+                        TextField("", text: $state.wanCoordURL)
                             .font(.system(size: 12.5, design: .monospaced))
                             .textFieldStyle(.roundedBorder)
                     }
                     HStack {
                         Text(L10n.t("net.relay_label"))
                             .frame(width: 144, alignment: .leading)
-                        TextField("https://openuu-relay.1kb.ren", text: $state.wanRelayURL)
+                        TextField("", text: $state.wanRelayURL)
                             .font(.system(size: 12.5, design: .monospaced))
                             .textFieldStyle(.roundedBorder)
                     }
@@ -302,8 +302,8 @@ struct NetworkAndLogsView: View {
                             .toggleStyle(.checkbox)
                         Spacer()
                         Button(L10n.t("net.use_public_btn")) {
-                            state.wanCoordURL = "https://openuu.1kb.ren"
-                            state.wanRelayURL = "https://openuu-relay.1kb.ren"
+                            state.wanCoordURL = ""
+                            state.wanRelayURL = ""
                             state.wanRelayAuthToken = AppState.defaultRelayToken
                             state.wanEnablePublicFallback = true
                             state.wanAllowInsecureTLS = false

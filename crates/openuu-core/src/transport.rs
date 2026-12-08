@@ -818,6 +818,18 @@ impl Drop for CloseOnDrop {
     }
 }
 
+/// Compares two passwords in constant time with respect to their contents (compares fixed-size
+/// SHA-256 digests so neither length nor the position of the first mismatch leaks via timing).
+fn passwords_match(provided: &str, expected: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let a = Sha256::digest(provided.as_bytes());
+    let b = Sha256::digest(expected.as_bytes());
+    a.iter()
+        .zip(b.iter())
+        .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+        == 0
+}
+
 async fn complete_host_handshake(
     backend: SessionBackend,
     mut ctrl_tx: BackendSendStream,
@@ -828,25 +840,10 @@ async fn complete_host_handshake(
     rate_limit_key: &str,
 ) -> Result<(Arc<PeerSession>, IncomingChannels, pb::Hello, Option<String>)> {
     let mut guard = CloseOnDrop::new(backend);
-    if let Err(_wait_secs) = limiter.check_allowed(rate_limit_key) {
-        let ack = pb::ControlEnvelope {
-            seq: 1,
-            payload: Some(pb::control_envelope::Payload::HelloAck(pb::HelloAck {
-                accepted: false,
-                reason: crate::wan::RATE_LIMIT_ERR.to_string(),
-                device_id: String::new(),
-                device_name: String::new(),
-                os: String::new(),
-                public_key: String::new(),
-            })),
-        };
-        let _ = ctrl_tx.write_all(&encode_control(&ack)?).await;
-        guard.take().close(2, b"rate limited");
-        return Err(OpenUUError::PairingRejected(
-            crate::wan::RATE_LIMIT_ERR.to_string(),
-        ));
-    }
 
+    // Read `Hello` first so a peer that proves a verified trusted key is never subject to the
+    // brute-force limiter (otherwise a host-wide lockout triggered by an attacker would also lock
+    // out the owner's already-paired devices).
     let first_env = read_control_frame(&mut ctrl_rx).await?;
     let hello = match first_env.payload {
         Some(pb::control_envelope::Payload::Hello(h)) => h,
@@ -859,16 +856,35 @@ async fn complete_host_handshake(
 
     let verified_peer_key =
         verify_channel_auth_proof(&hello.public_key, &hello.device_id, guard.backend());
+    let trusted = verified_peer_key
+        .as_deref()
+        .map(|pk| host_identity.is_trusted_authenticated(&hello.device_id, pk))
+        .unwrap_or(false);
+
+    if expected_pin.is_some() && !trusted {
+        if let Err(_wait_secs) = limiter.check_allowed(rate_limit_key) {
+            let ack = pb::ControlEnvelope {
+                seq: 1,
+                payload: Some(pb::control_envelope::Payload::HelloAck(pb::HelloAck {
+                    accepted: false,
+                    reason: crate::wan::RATE_LIMIT_ERR.to_string(),
+                    device_id: String::new(),
+                    device_name: String::new(),
+                    os: String::new(),
+                    public_key: String::new(),
+                })),
+            };
+            let _ = ctrl_tx.write_all(&encode_control(&ack)?).await;
+            guard.take().close(2, b"rate limited");
+            return Err(OpenUUError::PairingRejected(
+                crate::wan::RATE_LIMIT_ERR.to_string(),
+            ));
+        }
+    }
 
     let pin_ok = match expected_pin {
         None => true,
-        Some(pin) => {
-            let trusted = verified_peer_key
-                .as_deref()
-                .map(|pk| host_identity.is_trusted_authenticated(&hello.device_id, pk))
-                .unwrap_or(false);
-            trusted || (!pin.is_empty() && hello.pairing_pin == pin)
-        }
+        Some(pin) => trusted || (!pin.is_empty() && passwords_match(&hello.pairing_pin, pin)),
     };
 
     let mut reject_reason = String::new();
@@ -2072,6 +2088,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn global_lockout_blocks_untrusted_but_not_trusted_peers() {
+        let mut host_id = DeviceIdentity::ephemeral("Locked-Host").unwrap();
+        let trusted_client = DeviceIdentity::ephemeral("Owner-Laptop").unwrap();
+        let stranger = DeviceIdentity::ephemeral("Stranger").unwrap();
+        let password = "Strong-Pass-42";
+        host_id
+            .trust_peer(TrustedPeer {
+                device_id: trusted_client.device_id.clone(),
+                device_name: trusted_client.device_name.clone(),
+                cert_fingerprint: String::new(),
+                endpoint_id: trusted_client.endpoint_id_str(),
+                device_code: String::new(),
+                last_relay_url: String::new(),
+                last_ticket: String::new(),
+                last_connected_ms: 1,
+            })
+            .unwrap();
+
+        // Simulate an attacker that exhausted the host-wide budget from rotating sources.
+        let limiter = PinRateLimiter::default();
+        for i in 0..40 {
+            limiter.record_failure(&format!("fe80::{i:x}"));
+        }
+        assert!(limiter.check_allowed("127.0.0.1").is_err());
+
+        let endpoint = bind_host_endpoint(&host_id, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = endpoint.local_addr().unwrap();
+
+        // Trusted peer (verified key, no password) still gets in.
+        let (ep2, host2, lim2) = (endpoint.clone(), host_id.clone(), limiter.clone());
+        let host_task = tokio::spawn(async move {
+            accept_client_session_guarded(&ep2, &host2, Some(password), &lim2).await
+        });
+        let (client_session, _ch, ack) = connect_to_host(&trusted_client, addr, "").await.unwrap();
+        assert!(
+            ack.accepted,
+            "trusted peer must bypass the brute-force lockout"
+        );
+        let (host_session, _hch, _hello, verified) = host_task.await.unwrap().unwrap();
+        assert_eq!(
+            verified.as_deref(),
+            Some(trusted_client.endpoint_id_str().as_str())
+        );
+        client_session.close();
+        host_session.close();
+
+        // Untrusted peer is rate limited even with the correct password.
+        let (ep3, host3, lim3) = (endpoint.clone(), host_id.clone(), limiter.clone());
+        let host_task = tokio::spawn(async move {
+            accept_client_session_guarded(&ep3, &host3, Some(password), &lim3).await
+        });
+        let res = connect_to_host(&stranger, addr, password).await;
+        assert!(
+            res.map(|(_, _, ack)| !ack.accepted).unwrap_or(true),
+            "untrusted peer must be rejected during a host-wide lockout"
+        );
+        assert!(host_task.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
     async fn loopback_iroh_p2p_and_passwordless_trusted_reconnect() {
         let mut host_id = DeviceIdentity::ephemeral("HK-Remote-Host").unwrap();
         let client_id = DeviceIdentity::ephemeral("Mainland-Client").unwrap();
@@ -2508,5 +2584,94 @@ mod tests {
         host_sess.close();
         host_ep.close().await;
         client_ep.close().await;
+    }
+}
+
+#[cfg(test)]
+mod private_session_ip_tests {
+    use super::{passwords_match, private_session_ip, resolve_host_socket_addr};
+    use std::net::IpAddr;
+
+    fn ok(s: &str) -> bool {
+        private_session_ip(s.parse::<IpAddr>().unwrap())
+    }
+
+    #[test]
+    fn ipv4_private_ranges_and_boundaries() {
+        assert!(ok("10.0.0.1"));
+        assert!(ok("10.255.255.255"));
+        assert!(!ok("11.0.0.1"));
+        assert!(!ok("172.15.255.255"));
+        assert!(ok("172.16.0.1"));
+        assert!(ok("172.31.255.255"));
+        assert!(!ok("172.32.0.1"));
+        assert!(ok("192.168.0.1"));
+        assert!(!ok("192.169.0.1"));
+        assert!(ok("127.0.0.1"));
+        assert!(ok("127.255.255.254"));
+    }
+
+    #[test]
+    fn tailscale_cgnat_boundaries() {
+        assert!(!ok("100.63.255.255"));
+        assert!(ok("100.64.0.1"));
+        assert!(ok("100.127.255.255"));
+        assert!(!ok("100.128.0.1"));
+    }
+
+    #[test]
+    fn ipv4_link_local_and_public_rejected() {
+        // 169.254/16 is intentionally rejected: not a configured LAN or Tailscale address.
+        assert!(!ok("169.254.1.1"));
+        assert!(!ok("8.8.8.8"));
+        assert!(!ok("223.5.5.5"));
+        assert!(!ok("0.0.0.0"));
+        assert!(!ok("255.255.255.255"));
+    }
+
+    #[test]
+    fn ipv6_ranges() {
+        assert!(ok("::1"));
+        assert!(ok("fc00::1"));
+        assert!(ok("fd7a:115c:a1e0::1")); // Tailscale ULA
+        assert!(ok("fdff:ffff::1"));
+        assert!(ok("fe80::1"));
+        assert!(ok("febf::1"));
+        assert!(!ok("fec0::1"));
+        assert!(!ok("fbff::1"));
+        assert!(!ok("2001:4860:4860::8888"));
+        assert!(!ok("240e::1"));
+        assert!(!ok("::"));
+        assert!(!ok("ff02::1"));
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_follows_ipv4_rules() {
+        assert!(ok("::ffff:192.168.1.10"));
+        assert!(ok("::ffff:100.100.1.1"));
+        assert!(!ok("::ffff:8.8.8.8"));
+        assert!(!ok("::ffff:172.32.0.1"));
+    }
+
+    #[tokio::test]
+    async fn resolve_rejects_hostnames_and_public_ips() {
+        assert!(resolve_host_socket_addr("192.168.1.5", 39481).await.is_ok());
+        assert!(resolve_host_socket_addr("[fd00::5]", 39481).await.is_ok());
+        assert!(resolve_host_socket_addr("8.8.8.8", 39481).await.is_err());
+        assert!(resolve_host_socket_addr("[2001:db8::1]", 39481)
+            .await
+            .is_err());
+        assert!(resolve_host_socket_addr("localhost", 39481).await.is_err());
+        assert!(resolve_host_socket_addr("home.example.com", 39481)
+            .await
+            .is_err());
+    }
+
+    #[test]
+    fn password_compare() {
+        assert!(passwords_match("abcd1234", "abcd1234"));
+        assert!(!passwords_match("abcd1234", "abcd1235"));
+        assert!(!passwords_match("abcd123", "abcd1234"));
+        assert!(!passwords_match("", "abcd1234"));
     }
 }

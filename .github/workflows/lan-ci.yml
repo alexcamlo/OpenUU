@@ -1,9 +1,9 @@
 name: LAN hardening CI
 on:
   push:
-    branches: [security-hardening]
+    branches: [security-hardening, 'claude/**']
   pull_request:
-    branches: [main]
+    branches: [main, security-hardening]
   workflow_dispatch:
 permissions:
   contents: read
@@ -12,11 +12,23 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, windows-2022]
+        include:
+          # macOS is built on Intel: every macos-15 (arm64) job on this fork has been cancelled
+          # with "job was not acquired by Runner of type hosted" (pool capacity). The x86_64 app
+          # runs on Apple silicon through Rosetta 2. Re-add `macos-15` / OpenUU-macOS-arm64 when
+          # that pool is usable again.
+          - os: macos-15-intel
+            artifact: OpenUU-macOS-x86_64
+          - os: windows-2022
+            artifact: OpenUU-Windows-x64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - name: Verify Rust
@@ -28,7 +40,27 @@ jobs:
       - name: Build macOS
         if: runner.os == 'macOS'
         run: bash scripts/build-macos.sh
+      - name: Package macOS app
+        if: runner.os == 'macOS'
+        run: |
+          lipo -info build/OpenUU.app/Contents/MacOS/OpenUU
+          ditto -c -k --keepParent build/OpenUU.app "build/${{ matrix.artifact }}.zip"
       - name: Build Windows
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./scripts/build-windows.ps1
+      # build-windows.ps1 already produces build/OpenUU-Windows-x64.zip (portable) and
+      # build/OpenUU-Windows-x64-Setup.exe (Inno Setup installer).
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: build/${{ matrix.artifact }}*
+      - name: Upload build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
+          path: |
+            build/${{ matrix.artifact }}.zip
+            build/${{ matrix.artifact }}-Setup.exe
+          retention-days: 30
+          if-no-files-found: error
